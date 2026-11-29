@@ -20,8 +20,16 @@ struct Schedule {
     failures: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualRefresh {
+    Idle,
+    Pending,
+    Failed,
+}
+
 pub struct Scheduler {
     schedules: [Schedule; 7],
+    manual: [ManualRefresh; SECTIONS.len()],
     fast: Duration,
     seed: u64,
     history_pending: bool,
@@ -58,6 +66,7 @@ impl Scheduler {
         }
         Self {
             schedules,
+            manual: [ManualRefresh::Idle; SECTIONS.len()],
             fast: Duration::from_secs_f64(config.clone().clamped().refresh_interval),
             seed: seed.max(1),
             history_pending: false,
@@ -67,7 +76,9 @@ impl Scheduler {
     pub fn configure(&mut self, now: Instant, config: &Config) {
         self.fast = Duration::from_secs_f64(config.clone().clamped().refresh_interval);
         for section in SECTIONS {
-            if self.history_pending(section) {
+            if self.history_pending(section)
+                || self.manual[index(section)] == ManualRefresh::Pending
+            {
                 continue;
             }
             let period = self.period(section);
@@ -107,13 +118,19 @@ impl Scheduler {
         if self.history_pending(section) {
             return true;
         }
-        store.meta(section).state != State::Loading
-            && match section {
-                Section::History => history,
-                Section::FairShare | Section::PendingPrio => priority,
-                Section::PriorityConfig => priority && store.meta(section).state != State::Loaded,
-                _ => true,
-            }
+        let state = store.meta(section).state;
+        if state == State::Loading {
+            return false;
+        }
+        if self.manual[index(section)] == ManualRefresh::Pending {
+            return true;
+        }
+        match section {
+            Section::History => history,
+            Section::FairShare | Section::PendingPrio => priority,
+            Section::PriorityConfig => priority && state != State::Loaded,
+            _ => true,
+        }
     }
 
     pub fn due(&self, now: Instant, history: bool, priority: bool, store: &Store) -> Vec<Section> {
@@ -132,6 +149,11 @@ impl Scheduler {
             .filter(|section| self.eligible(*section, history, priority, store))
             .map(|section| self.schedules[index(section)].next)
             .min()
+    }
+
+    pub(super) fn request_manual(&mut self, section: Section, now: Instant, store: &Store) -> bool {
+        self.manual[index(section)] = ManualRefresh::Pending;
+        self.request(section, now, true, store)
     }
 
     pub fn request(&mut self, section: Section, now: Instant, force: bool, store: &Store) -> bool {
@@ -168,7 +190,12 @@ impl Scheduler {
         self.schedules[index(section)].next = now + Duration::from_secs(1);
     }
 
-    pub fn finished(&mut self, section: Section, failed: bool, now: Instant) {
+    pub fn finished(
+        &mut self,
+        section: Section,
+        failed: bool,
+        now: Instant,
+    ) -> Option<&'static str> {
         let slot = index(section);
         if failed {
             self.schedules[slot].failures = self.schedules[slot].failures.saturating_add(1).min(16);
@@ -182,6 +209,25 @@ impl Scheduler {
             let period = self.jitter(self.period(section));
             self.schedules[slot].next = now + period;
         }
+
+        if self.manual[slot] != ManualRefresh::Pending {
+            return None;
+        }
+        self.manual[slot] = if failed {
+            ManualRefresh::Failed
+        } else {
+            ManualRefresh::Idle
+        };
+        if self.manual.contains(&ManualRefresh::Pending) {
+            return None;
+        }
+        let errors = self.manual.contains(&ManualRefresh::Failed);
+        self.manual.fill(ManualRefresh::Idle);
+        Some(if errors {
+            "Refresh completed with errors"
+        } else {
+            "Refresh completed"
+        })
     }
 
     fn jitter(&mut self, base: Duration) -> Duration {
@@ -298,6 +344,69 @@ mod tests {
         assert_eq!(
             scheduler.due(now + Duration::from_secs(1), true, true, &store),
             [Section::RunningJobs]
+        );
+    }
+
+    #[test]
+    fn manual_refresh_reports_once_after_shared_and_requested_fetches_finish() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::new(now, &Config::default(), 4);
+        let mut store = Store::new();
+        let jobs = Section::RunningJobs;
+        let nodes = Section::Nodes;
+        let background = Section::FairShare;
+
+        store.begin(jobs);
+        assert!(!scheduler.request_manual(jobs, now, &store));
+        assert!(scheduler.request_manual(nodes, now, &store));
+        store.begin(nodes);
+        assert!(!scheduler.request_manual(nodes, now, &store));
+        assert_eq!(scheduler.finished(background, true, now), None);
+        assert_eq!(scheduler.finished(nodes, false, now), None);
+        assert_eq!(
+            scheduler.finished(jobs, false, now),
+            Some("Refresh completed")
+        );
+        assert_eq!(scheduler.finished(background, false, now), None);
+    }
+
+    #[test]
+    fn manual_refresh_waits_for_hidden_deferred_sections_and_reports_errors() {
+        let now = Instant::now();
+        let config = Config::default();
+        let mut scheduler = Scheduler::new(now, &config, 4);
+        let mut store = Store::new();
+        let priority = Section::PriorityConfig;
+        let generation = store.begin(priority);
+        store.apply(
+            priority,
+            generation,
+            Ok(crate::store::Dataset::PriorityConfig(Default::default())),
+            now,
+        );
+        assert!(scheduler.request_manual(priority, now, &store));
+        scheduler.deferred(priority, now, true);
+        scheduler.configure(now, &config);
+
+        let jobs = Section::RunningJobs;
+        assert!(scheduler.request_manual(jobs, now, &store));
+        assert_eq!(scheduler.finished(jobs, true, now), None);
+        let retry = now + Duration::from_secs(1);
+        assert!(
+            scheduler
+                .due(retry, false, false, &store)
+                .contains(&priority)
+        );
+        scheduler.dispatched(priority, retry);
+        assert_eq!(
+            scheduler.finished(priority, false, retry),
+            Some("Refresh completed with errors")
+        );
+
+        assert!(scheduler.request_manual(jobs, retry, &store));
+        assert_eq!(
+            scheduler.finished(jobs, false, retry),
+            Some("Refresh completed")
         );
     }
 

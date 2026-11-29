@@ -1,3 +1,5 @@
+mod preview;
+
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -5,7 +7,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use stoei::{VERSION, config, engine, paths, update};
 
 fn usage() -> &'static str {
-    "stoei — a terminal UI for monitoring Slurm jobs\n\nUsage:\n  stoei            launch the TUI\n  stoei update     replace this binary with the latest release\n  stoei reset      clear the persistent job journal\n  stoei version    print the version"
+    "stoei — a terminal UI for monitoring Slurm jobs\n\nUsage:\n  stoei                launch the TUI\n  stoei update         replace this binary with the latest release\n  stoei preview-update show a sample update notice\n  stoei reset          clear the persistent job journal\n  stoei version        print the version"
 }
 
 fn reset(path: &Path) -> Result<(), String> {
@@ -91,6 +93,7 @@ fn main() -> std::process::ExitCode {
             .and_then(|path| reset(&path))
             .map(|()| println!("stoei: cleared the job journal")),
         Some("update") => update_command(),
+        Some("preview-update") => preview::update_notice(),
         Some(command) => {
             eprintln!("stoei: unknown command {command:?}\n\n{}", usage());
             return std::process::ExitCode::from(2);

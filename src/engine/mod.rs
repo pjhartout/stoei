@@ -518,7 +518,7 @@ impl Runtime {
             return;
         }
         let error = self.store.meta(section).err.clone();
-        self.scheduler.finished(section, error.is_some(), now);
+        let completion = self.scheduler.finished(section, error.is_some(), now);
         if let Some(message) = outcome.notification {
             self.notify(match error {
                 Some(err) => format!("{message}: {err}"),
@@ -537,6 +537,9 @@ impl Runtime {
         }
         if let Some(changed) = outcome.changed {
             self.ui.dataset_changed(&self.store, changed);
+        }
+        if let Some(message) = completion {
+            self.notify(message.into());
         }
         self.dirty = true;
     }
@@ -619,6 +622,7 @@ impl Runtime {
 
     fn refresh(&mut self) {
         let now = Instant::now();
+        let mut requested = false;
         let mut dispatched = false;
         for section in SECTIONS {
             if matches!(
@@ -628,14 +632,15 @@ impl Runtime {
             {
                 continue;
             }
-            if self.scheduler.request(section, now, true, &self.store) {
+            if self.scheduler.request_manual(section, now, &self.store) {
+                requested = true;
                 dispatched |= self.dispatch(section, now, true);
             }
         }
         if dispatched && self.unavailable.is_some() {
             let _ = self.workers.enqueue(Work::Available);
         }
-        self.notify(if dispatched {
+        self.notify(if requested {
             "Refresh requested".into()
         } else {
             "Refresh already in progress".into()

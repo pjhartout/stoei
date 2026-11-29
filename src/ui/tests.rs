@@ -511,6 +511,8 @@ fn familiar_chrome_keeps_tab_divider_and_quit_controls_in_place() {
                 assert!(header.contains(title), "active tab missing: {header}");
                 assert_eq!(line(&buffer, 1), "─".repeat(usize::from(width)));
                 let footer = line(&buffer, height - 1);
+                assert!(!footer.contains('✦'));
+                assert!(!footer.contains("stoei update"));
                 assert!(footer.contains("? help"));
                 assert!(footer.contains("q quit"));
                 if width >= 80 {
@@ -545,19 +547,27 @@ fn release_prompt_fits_on_the_bottom_row_with_both_key_presets() {
                 render_buffer_with_release(&mut ui, &store, width, height, "1.2.3", Some("v1.2.4"));
             let row = height - 1;
             let footer = line(&buffer, row);
-            let prompt = footer.find("Run stoei update").expect("update prompt");
-            let prompt_cell = &buffer[(prompt as u16, row)];
+            let spark = (0..width)
+                .find(|&x| buffer[(x, row)].symbol() == "✦")
+                .expect("release badge");
+            assert_eq!(buffer[(spark, row)].bg, theme.success);
+            let prompt = footer.find("stoei update").expect("update command");
+            let prompt_cell = &buffer[(footer[..prompt].chars().count() as u16, row)];
             assert_eq!(prompt_cell.bg, theme.border);
             assert_eq!(prompt_cell.fg, theme.accent_alt);
             assert_eq!(line(&buffer, row - 1).trim(), "Saved");
+            if width == 18 {
+                assert_eq!(footer.trim(), "✦  stoei update");
+            }
             if width >= 40 {
                 assert!(prompt < footer.find(quit).expect("quit hint"));
             }
             if width >= 80 {
-                assert!(footer.contains("for v1.2.4"));
+                assert!(footer.contains("✦ v1.2.4"));
                 assert!(footer.ends_with(" sync 0s "));
             }
             if width == 191 {
+                assert!(footer.contains("✦ v1.2.4 landed!"));
                 assert!(footer.starts_with(" stoei  b sidebar "));
                 assert!(footer.find("L load").expect("context hints") < prompt);
                 assert_eq!(buffer[(0, row)].bg, theme.accent);

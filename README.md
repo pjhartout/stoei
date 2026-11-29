@@ -105,11 +105,14 @@ atomically replaces the running binary in place (so it needs write access to
 wherever `stoei` lives). This also turns a Cargo or source build (which
 reports `dev` from `stoei --version`) into the latest release. Release builds
 check for updates in the background on each launch and hourly while the TUI is
-open. When a newer version is available, the footer prompts you to run
-`stoei update`. If a check fails, stoei can still show the last release it
-found. Local `dev` builds skip automatic checks.
-The same command upgrades existing Go installations to Rust releases. Restart
-stoei after updating to use the new binary.
+open. When a newer version is available, a ✦ badge appears in the footer
+beside the `stoei update` command. If a check fails, stoei can still show the
+last release it found. Local `dev` builds skip automatic checks.
+The update command also upgrades existing Go installations to Rust releases.
+Restart stoei after updating to use the new binary.
+
+Run `stoei preview-update` to print a sample dashboard with the badge in your
+terminal's current width and theme. The preview works offline.
 
 ### Uninstalling
 
@@ -159,8 +162,9 @@ MIG allocations report an unavailable message.
 > may still ask users to select a longer refresh interval on busy clusters.
 
 Press `r` (`C-r` in emacs mode) to refresh immediately. Requests already in flight
-are shared, and “Refreshing…” stays visible until they finish. Your resource totals
-update together with your personal job list.
+are shared, and “Refreshing…” stays visible until they finish. A message in the
+bottom-left corner confirms when the refresh completes and flags any failures.
+Your resource totals update together with your personal job list.
 
 ### Keyboard shortcuts
 

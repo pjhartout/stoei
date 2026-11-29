@@ -144,7 +144,6 @@ impl Ui {
         status: &RuntimeStatus<'_>,
         theme: Theme,
     ) {
-        const UPDATE_PROMPT: &str = " Run stoei update ";
         frame.render_widget(Block::default().style(theme.bar()), area);
         let brand = if area.width >= 72 {
             Span::styled(" stoei ", theme.selected())
@@ -152,8 +151,10 @@ impl Ui {
             Span::default()
         };
         let width = usize::from(area.width) - brand.width();
+        let spark = Span::styled(" ✦ ", theme.chip(theme.success));
+        let command = Span::styled(" stoei update ", theme.bar_key());
         let controls_width = if status.update_available.is_some() {
-            width.saturating_sub(UPDATE_PROMPT.len())
+            width.saturating_sub(spark.width() + command.width())
         } else {
             width
         };
@@ -177,17 +178,17 @@ impl Ui {
         let mut controls = self.global_hints(controls_width - sync.width(), theme);
         controls.push_span(sync);
 
-        let notice = match status.update_available {
-            Some(version) => {
-                let full = Span::raw(format!("{UPDATE_PROMPT}for {} ", version_label(version)));
-                let prompt = if full.width() <= width - controls.width() {
-                    full
-                } else {
-                    Span::raw(UPDATE_PROMPT)
-                };
-                prompt.style(theme.bar_key())
-            }
-            None => Span::default(),
+        let notice = if let Some(version) = status.update_available {
+            let version = version_label(version);
+            let badge_width = width - controls.width() - command.width();
+            let badge = [format!(" ✦ {version} landed! "), format!(" ✦ {version} ")]
+                .into_iter()
+                .map(|text| Span::styled(text, spark.style))
+                .find(|badge| badge.width() <= badge_width)
+                .unwrap_or(spark);
+            Line::from(vec![badge, command])
+        } else {
+            Line::default()
         };
         let [start, hints, update, end] = Layout::horizontal([
             Constraint::Length(brand.width() as u16),
