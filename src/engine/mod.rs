@@ -6,7 +6,7 @@ mod worker;
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -26,6 +26,7 @@ use ratatui::backend::CrosstermBackend;
 use crate::VERSION;
 use crate::config::Config;
 use crate::log::LogRing;
+use crate::paths::LegacyCleanup;
 use crate::slurm::{Client, CommandError, ExecRunner, HistoryJob, Runner};
 use crate::store::{Dataset, Section, State, Store};
 use crate::ui::{ActionResult, Effect, RuntimeStatus, Ui};
@@ -34,6 +35,8 @@ use crate::update;
 use input::{Directive as InputDirective, Input};
 use scheduler::{SECTIONS, Scheduler};
 use worker::{Work, Workers};
+
+const LOG_EXPIRY_MIN_WAIT: Duration = Duration::from_secs(60);
 
 enum Event {
     Input(TerminalEvent),
@@ -47,6 +50,7 @@ enum Event {
     Completed(Result<Option<HistoryJob>, String>),
     Available(Result<(), String>),
     Latest(Result<String, String>),
+    LegacyLogsCleaned(LegacyCleanup),
     Copy {
         text: String,
         result: Result<(), String>,
@@ -243,6 +247,7 @@ struct Runtime {
     logs: LogRing,
     screen: Screen,
     releases: ReleaseChecks,
+    pending_legacy_cleanup: Option<PathBuf>,
     unavailable: Option<String>,
     dirty: bool,
     suspended: bool,
@@ -268,6 +273,7 @@ pub fn run(
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .map_err(|_| "cannot resolve username")?;
+    let data_dir = journal_path.parent().map(Path::to_path_buf);
     let client = Arc::new(Client::new(runner, user.clone(), journal_path));
     let (events_tx, events) = mpsc::sync_channel(64);
     let mut screen = Screen::new()?;
@@ -288,13 +294,14 @@ pub fn run(
         logs,
         screen,
         releases: ReleaseChecks::new(VERSION, now),
+        pending_legacy_cleanup: data_dir,
         unavailable: None,
         dirty: true,
         suspended: false,
         quit: false,
     };
     if let Some(err) = config_error {
-        runtime.notify(format!("Config: {err}; using defaults"));
+        runtime.notify_with_level("WARN", format!("Config: {err}; using defaults"));
     }
     runtime.workers.enqueue(Work::Available)?;
     runtime.event_loop()
@@ -302,7 +309,15 @@ pub fn run(
 
 impl Runtime {
     fn notify(&mut self, message: String) {
-        self.logs.append("INFO", message.clone());
+        self.notify_with_level("INFO", message);
+    }
+
+    fn notify_error(&mut self, message: String) {
+        self.notify_with_level("ERROR", message);
+    }
+
+    fn notify_with_level(&mut self, level: &str, message: String) {
+        self.logs.append(level, message.clone());
         self.ui.notify(message);
         self.dirty = true;
     }
@@ -311,11 +326,14 @@ impl Runtime {
         while !self.quit && !self.input.stopped() {
             let now = Instant::now();
             self.dirty |= self.ui.expire(now);
+            if self.ui.logs_visible() {
+                self.dirty |= self.logs.prune(now);
+            }
             self.dispatch_due(now);
             if self.dirty && !self.suspended {
                 self.draw()?;
             }
-            let event = match self.next_deadline() {
+            let event = match self.next_deadline(Instant::now()) {
                 Some(deadline) => match self
                     .events
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -339,17 +357,19 @@ impl Runtime {
         self.screen.leave()
     }
 
-    fn next_deadline(&self) -> Option<Instant> {
-        self.scheduler
-            .next_deadline(
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        compute_next_deadline(
+            self.scheduler.next_deadline(
                 self.ui.history_visible(),
                 self.ui.needs_priority(),
                 &self.store,
-            )
-            .into_iter()
-            .chain(self.ui.next_deadline())
-            .chain(self.releases.next)
-            .min()
+            ),
+            self.ui.next_deadline(),
+            self.ui.logs_visible(),
+            self.logs.next_expiry(),
+            self.releases.next,
+            now,
+        )
     }
 
     fn draw(&mut self) -> Result<(), String> {
@@ -380,6 +400,15 @@ impl Runtime {
         }
         self.releases
             .dispatch_due(now, || self.workers.enqueue(Work::Latest).is_ok());
+        if (self.store.settled(Section::Nodes) || self.unavailable.is_some())
+            && let Some(dir) = self.pending_legacy_cleanup.take()
+            && self
+                .workers
+                .enqueue(Work::CleanupLegacyLogs(dir.clone()))
+                .is_err()
+        {
+            self.pending_legacy_cleanup = Some(dir);
+        }
     }
 
     fn dispatch(&mut self, section: Section, now: Instant, force: bool) -> bool {
@@ -423,13 +452,17 @@ impl Runtime {
                 match self.store.add_completed_job(job) {
                     Ok(true) => self.ui.dataset_changed(&self.store, Section::History),
                     Ok(false) => {}
-                    Err(err) => self.notify(err),
+                    Err(err) => self.notify_error(err),
                 }
                 self.dirty = true;
             }
-            Event::Completed(Err(err)) => self
-                .logs
-                .append("ERROR", format!("completion lookup: {err}")),
+            Event::Completed(Err(err)) => {
+                self.logs
+                    .append("ERROR", format!("completion lookup: {err}"));
+                if self.ui.logs_visible() {
+                    self.dirty = true;
+                }
+            }
             Event::Completed(Ok(None)) => self.request_history(true),
             Event::Available(result) => {
                 if let Err(err) = &result {
@@ -441,12 +474,27 @@ impl Runtime {
             Event::Latest(result) => {
                 self.dirty |= self.releases.finished(Instant::now(), result);
             }
+            Event::LegacyLogsCleaned(outcome) => {
+                let mut logged = false;
+                if let Some(summary) = outcome.summary() {
+                    self.logs.append("INFO", summary);
+                    logged = true;
+                }
+                for err in outcome.errors {
+                    self.logs
+                        .append("WARN", format!("legacy data cleanup: {err}"));
+                    logged = true;
+                }
+                if logged && self.ui.logs_visible() {
+                    self.dirty = true;
+                }
+            }
             Event::Copy { text, result } => self.notify(match result {
                 Ok(()) => "Copied path".into(),
                 Err(_) => text,
             }),
             Event::WorkerError(err) => {
-                self.notify(err);
+                self.notify_error(err);
                 self.quit = true;
                 let _ = self.input.send(InputDirective::Stop);
             }
@@ -503,7 +551,7 @@ impl Runtime {
             && let Some(warning) = &history.warning
         {
             // Accounting reconciliation warnings apply to every history window.
-            self.notify(warning.clone());
+            self.notify_with_level("WARN", warning.clone());
         }
         let now = Instant::now();
         if section == Section::History
@@ -520,10 +568,8 @@ impl Runtime {
         let error = self.store.meta(section).err.clone();
         let completion = self.scheduler.finished(section, error.is_some(), now);
         if let Some(message) = outcome.notification {
-            self.notify(match error {
-                Some(err) => format!("{message}: {err}"),
-                None => message,
-            });
+            apply_section_notification(&mut self.ui, &self.logs, section, message, error);
+            self.dirty = true;
         }
         match outcome.completed_ids.as_slice() {
             [] => {}
@@ -538,8 +584,8 @@ impl Runtime {
         if let Some(changed) = outcome.changed {
             self.ui.dataset_changed(&self.store, changed);
         }
-        if let Some(message) = completion {
-            self.notify(message.into());
+        if let Some(completion) = completion {
+            self.notify_with_level(completion.log_level(), completion.message().into());
         }
         self.dirty = true;
     }
@@ -606,7 +652,7 @@ impl Runtime {
                             }
                             pending.extend(followups);
                         } else {
-                            self.notify(err);
+                            self.notify_error(err);
                         }
                     }
                 }
@@ -672,6 +718,44 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.input.stop();
+    }
+}
+
+fn compute_next_deadline(
+    scheduler: Option<Instant>,
+    toasts: Option<Instant>,
+    logs_visible: bool,
+    log_expiry: Option<Instant>,
+    releases: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let log_deadline = logs_visible
+        .then(|| log_expiry.map(|expiry| expiry.max(now + LOG_EXPIRY_MIN_WAIT)))
+        .flatten();
+    [scheduler, toasts, log_deadline, releases]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
+fn apply_section_notification(
+    ui: &mut Ui,
+    logs: &LogRing,
+    section: Section,
+    notification: String,
+    error: Option<String>,
+) {
+    match error {
+        Some(err) => {
+            let message = format!("{notification}: {err}");
+            logs.append("ERROR", message.clone());
+            ui.notify_section(section.name(), message);
+        }
+        None => {
+            ui.clear_storage_errors_for(section.name());
+            logs.append("INFO", notification.clone());
+            ui.notify(notification);
+        }
     }
 }
 
@@ -819,5 +903,61 @@ mod event_tests {
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn hidden_logs_add_no_expiry_wakeups_and_visible_logs_batch_expiries() {
+        let now = Instant::now();
+        let scheduler = Some(now + Duration::from_secs(120));
+        let soon_expiry = Some(now + Duration::from_secs(5));
+        let later_expiry = Some(now + Duration::from_secs(90));
+
+        assert_eq!(
+            compute_next_deadline(None, None, false, soon_expiry, None, now),
+            None
+        );
+        assert_eq!(
+            compute_next_deadline(scheduler, None, false, soon_expiry, None, now),
+            scheduler
+        );
+        assert_eq!(
+            compute_next_deadline(scheduler, None, true, soon_expiry, None, now),
+            Some(now + LOG_EXPIRY_MIN_WAIT)
+        );
+        assert_eq!(
+            compute_next_deadline(scheduler, None, true, later_expiry, None, now),
+            later_expiry
+        );
+    }
+
+    #[test]
+    fn section_recovery_clears_storage_full_toast_and_logs_levels() {
+        let mut ui = Ui::new(Config::default());
+        let logs = LogRing::default();
+        let now = Instant::now();
+
+        apply_section_notification(
+            &mut ui,
+            &logs,
+            Section::History,
+            "history: data refresh failed".into(),
+            Some("No space left on device (os error 28)".into()),
+        );
+        let (_, entries) = logs.snapshot_since(0, now).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].level, "ERROR");
+        assert!(ui.next_deadline().is_some());
+
+        apply_section_notification(
+            &mut ui,
+            &logs,
+            Section::History,
+            "history: data refresh recovered".into(),
+            None,
+        );
+        let (_, entries) = logs.snapshot_since(0, now).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].level, "INFO");
+        assert!(!ui.clear_storage_errors_for(Section::History.name()));
     }
 }

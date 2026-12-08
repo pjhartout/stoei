@@ -165,8 +165,8 @@ impl Journal {
     fn write(&self, records: &BTreeMap<String, JournalRecord>) -> io::Result<()> {
         let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
         let mut temporary = tempfile::Builder::new()
-            .prefix("jobs-")
-            .suffix(".tmp")
+            .prefix(crate::paths::JOURNAL_TEMP_PREFIX)
+            .suffix(crate::paths::JOURNAL_TEMP_SUFFIX)
             .tempfile_in(directory)?;
         {
             let mut writer =

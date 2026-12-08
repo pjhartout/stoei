@@ -20,6 +20,28 @@ struct Schedule {
     failures: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshCompletion {
+    Ok,
+    WithErrors,
+}
+
+impl RefreshCompletion {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Ok => "Refresh completed",
+            Self::WithErrors => "Refresh completed with errors",
+        }
+    }
+
+    pub fn log_level(self) -> &'static str {
+        match self {
+            Self::Ok => "INFO",
+            Self::WithErrors => "WARN",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ManualRefresh {
     Idle,
@@ -195,7 +217,7 @@ impl Scheduler {
         section: Section,
         failed: bool,
         now: Instant,
-    ) -> Option<&'static str> {
+    ) -> Option<RefreshCompletion> {
         let slot = index(section);
         if failed {
             self.schedules[slot].failures = self.schedules[slot].failures.saturating_add(1).min(16);
@@ -224,9 +246,9 @@ impl Scheduler {
         let errors = self.manual.contains(&ManualRefresh::Failed);
         self.manual.fill(ManualRefresh::Idle);
         Some(if errors {
-            "Refresh completed with errors"
+            RefreshCompletion::WithErrors
         } else {
-            "Refresh completed"
+            RefreshCompletion::Ok
         })
     }
 
@@ -365,7 +387,7 @@ mod tests {
         assert_eq!(scheduler.finished(nodes, false, now), None);
         assert_eq!(
             scheduler.finished(jobs, false, now),
-            Some("Refresh completed")
+            Some(RefreshCompletion::Ok)
         );
         assert_eq!(scheduler.finished(background, false, now), None);
     }
@@ -400,13 +422,13 @@ mod tests {
         scheduler.dispatched(priority, retry);
         assert_eq!(
             scheduler.finished(priority, false, retry),
-            Some("Refresh completed with errors")
+            Some(RefreshCompletion::WithErrors)
         );
 
         assert!(scheduler.request_manual(jobs, retry, &store));
         assert_eq!(
             scheduler.finished(jobs, false, retry),
-            Some("Refresh completed")
+            Some(RefreshCompletion::Ok)
         );
     }
 

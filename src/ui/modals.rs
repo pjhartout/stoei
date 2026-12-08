@@ -6,7 +6,9 @@ use crate::config::{Config, THEMES};
 use crate::store::{self, JobDetail, Store};
 
 use super::gpu::GpuView;
-use super::{Effect, JobSnapshot, ReadToken, Tail, Ui, ViewRead, append_bounded};
+use super::{
+    Effect, JobSnapshot, ReadToken, Tail, Ui, ViewRead, append_bounded, is_storage_full_error,
+};
 
 pub(super) enum Modal {
     Job(DetailView),
@@ -162,6 +164,8 @@ impl Modal {
 }
 
 pub(super) type Response = (bool, Vec<Effect>, Option<Modal>);
+
+const SETTINGS_STORAGE_KEY: &str = "settings";
 
 impl Ui {
     pub(super) fn handle_modal(&mut self, key: KeyEvent, store: &Store) -> Vec<Effect> {
@@ -495,13 +499,20 @@ impl Ui {
                 if let Modal::Settings(view) = self.modals.remove(position) {
                     self.config = view.draft;
                 }
+                self.clear_storage_errors_for(SETTINGS_STORAGE_KEY);
                 self.notify("Settings saved".into());
                 vec![Effect::Refresh]
             }
             Err(error) => {
                 if let Modal::Settings(view) = &mut self.modals[position] {
                     view.saving = false;
-                    view.error = Some(error);
+                    view.error = Some(error.clone());
+                }
+                if is_storage_full_error(&error) {
+                    self.notify_section(
+                        SETTINGS_STORAGE_KEY,
+                        format!("Save settings failed: {error}"),
+                    );
                 }
                 Vec::new()
             }

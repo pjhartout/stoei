@@ -1141,6 +1141,189 @@ fn notifications_have_deadlines_only_while_visible_and_stay_bounded() {
 }
 
 #[test]
+fn storage_full_errors_stay_visible_for_120s_wrap_cause_first_and_keep_manual_feedback() {
+    let store = populated_store();
+    let mut ui = Ui::new(Config::default());
+    let now = Instant::now();
+    let full = "history: data refresh failed: job journal /home/alice/.local/share/stoei/jobs.jsonl: No space left on device (os error 28)";
+    ui.notify_section_at(Some(Section::History.name()), full.into(), now);
+    assert_eq!(ui.next_deadline(), Some(now + Duration::from_secs(120)));
+
+    for index in 0..5 {
+        ui.notify_at(
+            format!("Refresh notice {index}"),
+            now + Duration::from_secs(1),
+        );
+    }
+    assert_eq!(ui.toasts.len(), TOAST_CAPACITY);
+    assert_eq!(ui.next_deadline(), Some(now + Duration::from_secs(21)));
+
+    let buffer = render_buffer(&mut ui, &store, 80, 30);
+    let rendered = (0..buffer.area.height)
+        .map(|row| line(&buffer, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Storage full (No space left on device)"));
+    assert!(rendered.contains("jobs.jsonl"));
+    assert!(rendered.contains("Refresh notice 4"));
+    let toast_row = (0..buffer.area.height)
+        .find(|&row| line(&buffer, row).contains("Storage full (No space left on device)"))
+        .expect("storage-full error must stay within visible toast rows");
+    let theme = theme::Theme::by_name(&ui.config().theme);
+    assert_eq!(buffer[(1, toast_row)].fg, theme.error);
+
+    assert!(ui.expire(now + Duration::from_secs(21)));
+    assert_eq!(ui.toasts.len(), 1);
+    assert_eq!(ui.next_deadline(), Some(now + Duration::from_secs(120)));
+
+    ui.notify_section_at(
+        Some(Section::History.name()),
+        full.into(),
+        now + Duration::from_secs(30),
+    );
+    assert_eq!(ui.toasts.len(), 1);
+    assert_eq!(ui.next_deadline(), Some(now + Duration::from_secs(150)));
+    assert!(!ui.expire(now + Duration::from_secs(149)));
+    assert!(ui.expire(now + Duration::from_secs(150)));
+    assert_eq!(ui.next_deadline(), None);
+
+    for section in [
+        Section::RunningJobs.name(),
+        Section::History.name(),
+        Section::Nodes.name(),
+        Section::FairShare.name(),
+    ] {
+        ui.notify_section_at(
+            Some(section),
+            format!(
+                "{section}: data refresh failed: /home/alice/.local/share/stoei/jobs.jsonl: Disk quota exceeded (os error 122)"
+            ),
+            now,
+        );
+    }
+    assert_eq!(
+        ui.toasts.iter().filter(|toast| toast.storage_full).count(),
+        MAX_STORAGE_FULL_TOASTS
+    );
+    ui.notify_at("Job 123 cancelled".into(), now + Duration::from_secs(2));
+    for (width, height) in [(80, 30), (80, 6)] {
+        let crowded = render(&mut ui, &store, width, height);
+        assert!(crowded.contains("Storage full (Disk quota exceeded)"));
+        assert!(crowded.contains("Job 123 cancelled"));
+    }
+
+    assert!(ui.clear_storage_errors_for(Section::Nodes.name()));
+    assert!(ui.clear_storage_errors_for(Section::FairShare.name()));
+    assert!(ui.toasts.iter().all(|toast| !toast.storage_full));
+}
+
+#[test]
+fn storage_full_classifier_and_config_save_errors_behave_precisely() {
+    for positive in [
+        "No space left on device (os error 28)",
+        "Disk quota exceeded (os error 122)",
+        "write failed: ENOSPC",
+        "write failed: EDQUOT",
+        "disk full",
+        "storage full",
+    ] {
+        assert!(
+            is_storage_full_error(positive),
+            "expected match: {positive}"
+        );
+    }
+    for negative in [
+        "journal output exceeds size limit",
+        "journal exceeds file size limit",
+        "association quota exceeded",
+        "connection refused",
+        "read-only directory",
+    ] {
+        assert!(
+            !is_storage_full_error(negative),
+            "unexpected match: {negative}"
+        );
+    }
+
+    let store = populated_store();
+    let mut ui = Ui::new(Config::default());
+    ui.handle_key(key(KeyCode::Char('s')), &store);
+    assert!(matches!(
+        ui.handle_key(ctrl('s'), &store).first(),
+        Some(Effect::SaveConfig(_))
+    ));
+    ui.receive(ActionResult::ConfigSaved(Err("read-only directory".into())));
+    assert!(ui.toasts.is_empty());
+
+    assert!(matches!(
+        ui.handle_key(ctrl('s'), &store).first(),
+        Some(Effect::SaveConfig(_))
+    ));
+    ui.receive(ActionResult::ConfigSaved(Err(
+        "No space left on device (os error 28)".into(),
+    )));
+    assert_eq!(ui.toasts.len(), 1);
+    assert!(ui.toasts[0].storage_full);
+    assert!(matches!(
+        ui.handle_key(ctrl('s'), &store).first(),
+        Some(Effect::SaveConfig(_))
+    ));
+    ui.receive(ActionResult::ConfigSaved(Ok(())));
+    assert!(ui.toasts.iter().all(|toast| !toast.storage_full));
+    assert!(render(&mut ui, &store, 80, 24).contains("Settings saved"));
+}
+
+#[test]
+fn logs_tab_drops_expired_entries_and_preserves_styling() {
+    let store = populated_store();
+    let mut ui = Ui::new(Config::default());
+    ui.handle_key(key(KeyCode::Char('5')), &store);
+    assert!(ui.logs_visible());
+
+    let start = Instant::now();
+    let logs = LogRing::with_limits(crate::log::MAX_TOTAL_BYTES, Duration::from_secs(60));
+    logs.append_at("12:00:00".into(), "WARN", "expiring warning".into(), start);
+    logs.append_at(
+        "12:00:30".into(),
+        "ERROR",
+        "retained error".into(),
+        start + Duration::from_secs(30),
+    );
+
+    let render_at = |ui: &mut Ui, at: Instant| {
+        let status = RuntimeStatus {
+            version: "dev",
+            update_available: None,
+            unavailable: None,
+            logs: &logs,
+            today: NaiveDate::from_ymd_opt(2026, 9, 30).unwrap(),
+            now: at,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal
+            .draw(|frame| ui.render(frame, &store, &status))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    };
+
+    let first = render_at(&mut ui, start + Duration::from_secs(35));
+    let first_text = (0..first.area.height)
+        .map(|row| line(&first, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(first_text.contains("[  WARN  ] expiring warning"));
+    assert!(first_text.contains("[ ERROR  ] retained error"));
+
+    let after_expiry = render_at(&mut ui, start + Duration::from_secs(60));
+    let after_text = (0..after_expiry.area.height)
+        .map(|row| line(&after_expiry, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!after_text.contains("expiring warning"));
+    assert!(after_text.contains("[ ERROR  ] retained error"));
+}
+
+#[test]
 fn settings_only_apply_after_successful_persistence() {
     let store = populated_store();
     let mut ui = Ui::new(Config::default());
