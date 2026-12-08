@@ -888,7 +888,7 @@ fn timeline_uses_injected_calendar_and_surfaces_requeues() {
     );
     assert_eq!(
         format_compact_timeline(submit, "Unknown", "", "PENDING", 0, today),
-        "09-29 09:00 ⏳"
+        "09-29 09:00 → …"
     );
     assert_eq!(
         format_compact_timeline("N/A", start, end, "FAILED", 3, today),

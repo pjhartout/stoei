@@ -1,4 +1,5 @@
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -54,10 +55,9 @@ impl Ui {
             self.sidebar.area = body;
             let width = self.sidebar.width();
             let main = if width > 0 {
-                let lines = super::cluster::lines(store, theme);
                 let [main, sidebar] =
                     Layout::horizontal([Constraint::Min(1), Constraint::Length(width)]).areas(body);
-                super::cluster::render_sidebar(frame, sidebar, lines, &mut self.sidebar, theme);
+                super::cluster::render_sidebar(frame, sidebar, store, &mut self.sidebar, theme);
                 main
             } else {
                 body
@@ -67,6 +67,7 @@ impl Ui {
         frame.render_widget(Paragraph::new(toasts), toast_area);
         self.render_footer(frame, footer, store, status, theme);
         if let Some(modal) = self.modals.last_mut() {
+            dim_outside(frame.buffer_mut(), toast_area, theme);
             render_modal(
                 frame,
                 modal,
@@ -874,38 +875,58 @@ fn render_modal(
 ) {
     let area = modal_area(frame.area(), modal);
     frame.render_widget(Clear, area);
+    let short_hint = keyed_line(
+        &format!(" {} ", modal_short_hint(modal)),
+        theme.subtle(),
+        theme,
+    );
+    let hint = Some(keyed_line(
+        &format!(" {} ", modal_hint(modal)),
+        theme.subtle(),
+        theme,
+    ))
+    .filter(|hint| hint.width() + 4 <= usize::from(area.width))
+    .unwrap_or(short_hint);
+    let horizontal = u16::from(area.width >= 28) * 2;
+    let vertical = u16::from(area.height >= 7);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme.text().fg(theme.border))
-        .padding(Padding::new(
-            u16::from(area.width >= 28) * 2,
-            u16::from(area.width >= 28) * 2,
-            u16::from(area.height >= 14),
-            u16::from(area.height >= 14),
-        ))
+        .border_style(theme.text().fg(theme.accent))
+        .title(Span::styled(modal_title(modal), theme.title()))
+        .title_bottom(hint)
+        .padding(Padding::new(horizontal, horizontal, vertical, vertical))
         .style(theme.text());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let gap = u16::from(inner.height >= 8);
-    let [title, _, body, _, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(gap),
-        Constraint::Min(0),
-        Constraint::Length(gap),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    frame.render_widget(
-        Paragraph::new(modal_title(modal).trim().to_owned()).style(theme.title()),
-        title,
-    );
-    render_modal_content(frame, body, modal, store, theme, key_mode, version);
-    let hint = if footer.width < 45 {
-        modal_short_hint(modal)
-    } else {
-        modal_hint(modal)
-    };
-    frame.render_widget(Paragraph::new(hint).style(theme.subtle()), footer);
+    render_modal_content(frame, inner, modal, store, theme, key_mode, version);
+}
+
+/// Fades everything behind a modal except toasts, which may report the modal's own actions.
+fn dim_outside(buffer: &mut Buffer, keep: Rect, theme: Theme) {
+    let area = buffer.area;
+    for y in (area.top()..area.bottom()).filter(|y| !(keep.top()..keep.bottom()).contains(y)) {
+        for x in area.left()..area.right() {
+            let cell = &mut buffer[(x, y)];
+            cell.fg = theme.dimmed(cell.fg);
+            cell.bg = theme.dimmed(cell.bg);
+        }
+    }
+}
+
+/// Styles the backtick-quoted keys in `text` and the rest with `style`.
+fn keyed_line(text: &str, style: ratatui::style::Style, theme: Theme) -> Line<'static> {
+    Line::from(
+        text.split('`')
+            .enumerate()
+            .filter(|(_, part)| !part.is_empty())
+            .map(|(index, part)| {
+                Span::styled(
+                    part.to_owned(),
+                    if index % 2 == 1 { theme.key() } else { style },
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn modal_title(modal: &Modal) -> String {
@@ -930,29 +951,29 @@ fn modal_title(modal: &Modal) -> String {
 
 fn modal_hint(modal: &Modal) -> &'static str {
     match modal {
-        Modal::Job(_) => "Esc close · v GPUs · o/e logs · m modify · r reload",
-        Modal::Gpu(_) => "Esc back · r refresh · ↑↓ scroll · ←→ pan",
-        Modal::Log(_) => "Esc close · / search · n/N match · r reload · e editor",
-        Modal::Modify(view) if view.editing => "Esc back · Enter apply · C-u clear",
-        Modal::Modify(_) => "Esc close · ↑↓ choose · Enter edit/apply",
-        Modal::Cancel { .. } => "Esc abort · ←→/Tab choose · Enter confirm",
-        Modal::Input { .. } => "Esc close · Enter inspect",
-        Modal::Settings(_) => "Esc cancel · C-s save · ↑↓ field · ←→ change",
-        _ => "Esc close · ↑↓ scroll · ←→ pan",
+        Modal::Job(_) => "`Esc` close · `v` GPUs · `o`/`e` logs · `m` modify · `r` reload",
+        Modal::Gpu(_) => "`Esc` back · `r` refresh · `↑↓` scroll · `←→` pan",
+        Modal::Log(_) => "`Esc` close · `/` search · `n`/`N` match · `r` reload · `e` editor",
+        Modal::Modify(view) if view.editing => "`Esc` back · `Enter` apply · `C-u` clear",
+        Modal::Modify(_) => "`Esc` close · `↑↓` choose · `Enter` edit/apply",
+        Modal::Cancel { .. } => "`Esc` abort · `←→`/`Tab` choose · `Enter` confirm",
+        Modal::Input { .. } => "`Esc` close · `Enter` inspect",
+        Modal::Settings(_) => "`Esc` cancel · `C-s` save · `↑↓` field · `←→` change",
+        _ => "`Esc` close · `↑↓` scroll · `←→` pan",
     }
 }
 
 fn modal_short_hint(modal: &Modal) -> &'static str {
     match modal {
-        Modal::Settings(_) => "Esc cancel · C-s save",
-        Modal::Modify(view) if view.editing => "Esc back · Enter apply",
-        Modal::Modify(_) => "Esc close · Enter edit",
-        Modal::Cancel { .. } => "Esc abort · Enter confirm",
-        Modal::Input { .. } => "Esc close · Enter inspect",
-        Modal::Log(_) => "Esc close · / search",
-        Modal::Gpu(_) => "Esc back · r refresh",
-        Modal::Job(_) => "Esc close · v GPUs · r reload",
-        _ => "Esc close · ↑↓ scroll",
+        Modal::Settings(_) => "`Esc` cancel · `C-s` save",
+        Modal::Modify(view) if view.editing => "`Esc` back · `Enter` apply",
+        Modal::Modify(_) => "`Esc` close · `Enter` edit",
+        Modal::Cancel { .. } => "`Esc` abort · `Enter` confirm",
+        Modal::Input { .. } => "`Esc` close · `Enter` inspect",
+        Modal::Log(_) => "`Esc` close · `/` search",
+        Modal::Gpu(_) => "`Esc` back · `r` refresh",
+        Modal::Job(_) => "`Esc` close · `v` GPUs · `r` reload",
+        _ => "`Esc` close · `↑↓` scroll",
     }
 }
 
@@ -1014,7 +1035,7 @@ fn render_modal_content(
         Modal::Load { scroll, horizontal } => render_scrolled(
             frame,
             area,
-            super::cluster::lines(store, theme),
+            super::cluster::lines(store, theme, usize::from(area.width)),
             scroll,
             horizontal,
             theme,
@@ -1587,30 +1608,112 @@ fn pending_lines(store: &Store, name: &str, account: bool, theme: Theme) -> Vec<
 
 fn help_lines(mode: &str, version: &str, theme: Theme) -> Vec<Line<'static>> {
     let globals = if mode == "emacs" {
-        " C-s filter · C-o sort · C-r refresh · C-, settings · C-h help · C-q quit"
+        "`C-s` filter · `C-o` sort · `C-r` refresh · `C-,` settings · `C-h` help · `C-q` quit"
     } else {
-        " / filter · o sort · r refresh · s settings · ? help · q quit"
+        "`/` filter · `o` sort · `r` refresh · `s` settings · `?` help · `q` quit"
     };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            if version == "dev" {
-                "stoei · local development build".into()
-            } else {
-                format!("stoei · {}", clean(version))
-            },
-            theme.title(),
-        )),
-        Line::default(),
+    let sections: [(&str, &[&str]); 12] = [
+        (
+            "Navigation",
+            &[
+                "`1–5` tabs · `Tab`/`Shift+Tab` next/previous · `↑↓` rows · `PgUp`/`PgDn` pages",
+                "`g`/`G` first/last · `←→` horizontal scrolling · `Enter` inspect",
+                globals,
+            ],
+        ),
+        (
+            "Jobs",
+            &[
+                "`i` enter a job ID · `c` cancel active job (confirmation defaults to No)",
+                "Completed jobs appear alongside your live jobs.",
+            ],
+        ),
+        (
+            "Users",
+            &["`r` Running · `p` Pending · `Enter` user summary"],
+        ),
+        (
+            "Priority",
+            &[
+                "`m` My Priority · `u` Active Users · `a` Accounts · `j` Pending Jobs",
+                "Fair-share rank is among users with recent usage.",
+                "Queue positions are per partition; multi-partition jobs appear in each queue.",
+            ],
+        ),
+        (
+            "Filtering and sorting",
+            &[
+                "Filter text matches a case-insensitive literal substring.",
+                "Combine column:value constraints (state:RUNNING name:train) with free text.",
+                "`Enter` keeps the filter; `Esc` clears it. Sort cycles ascending, descending, then next column.",
+            ],
+        ),
+        (
+            "Job detail",
+            &[
+                "`v` current GPU snapshot · `o` stdout · `e` stderr · `m` modify · `r` refresh detail",
+                "GPU snapshots run only on request; `r` resamples and `Esc` returns to details.",
+                "Live usage is visible only for your own running jobs.",
+                "CPU efficiency uses all allocated CPUs; MIG GPU utilization is unavailable.",
+            ],
+        ),
+        (
+            "Job modification",
+            &[
+                "Array throttle · Partition · TimeLimit · QOS · Nice · JobName",
+                "Hold/Release · Other raw Key=Value · `Enter` apply · `Esc` back",
+            ],
+        ),
+        (
+            "Log viewer",
+            &[
+                "`/` literal search · `n`/`N` next/previous match · `r` reload",
+                "`c` copy path · `e` external editor ($VISUAL/$EDITOR, otherwise vi)",
+                "`l` toggle original line numbers · `g`/`G` top/bottom · `←→` horizontal scroll",
+            ],
+        ),
+        (
+            "Settings",
+            &[
+                "`↑↓`/`Tab` choose field · `←→` cycle theme/keybindings · edit numeric values",
+                "`C-s` save · `Enter` advance/save last field · `Esc` cancel",
+            ],
+        ),
+        (
+            "Cluster load",
+            &["`L` opens a scrollable summary; wide terminals also show the sidebar."],
+        ),
+        (
+            "Cluster sidebar",
+            &[
+                "`b` collapse/restore · `[` / `]` narrow/widen · `=` automatic width",
+                "`Alt+↑/↓` vertical scroll",
+            ],
+        ),
+        (
+            "Exit",
+            &["`q` closes a modal or quits the dashboard; `C-c` quits."],
+        ),
     ];
-    lines.extend([" Navigation", " 1–5 tabs · Tab/Shift+Tab next/previous · ↑↓ rows · PgUp/PgDn pages", " g/G first/last · ←→ horizontal scrolling · Enter inspect", globals, "", " Jobs", " i enter a job ID · c cancel active job (confirmation defaults to No)", " Completed jobs appear alongside your live jobs.", "", " Users", " r Running · p Pending · Enter user summary", "", " Priority", " m My Priority · u Active Users · a Accounts · j Pending Jobs", " Fair-share rank is among users with recent usage.", " Queue positions are per partition; multi-partition jobs appear in each queue.", "", " Filtering and sorting", " Filter text matches a case-insensitive literal substring.", " Combine column:value constraints (state:RUNNING name:train) with free text.", " Enter keeps the filter; Esc clears it. Sort cycles ascending, descending, then next column.", "", " Job detail", " v current GPU snapshot · o stdout · e stderr · m modify · r refresh detail", " GPU snapshots run only on request; r resamples and Esc returns to details.", " Live usage is visible only for your own running jobs.", " CPU efficiency uses all allocated CPUs; MIG GPU utilization is unavailable.", "", " Job modification", " Array throttle · Partition · TimeLimit · QOS · Nice · JobName", " Hold/Release · Other raw Key=Value · Enter apply · Esc back", "", " Log viewer", " / literal search · n/N next/previous match · r reload", " c copy path · e external editor ($VISUAL/$EDITOR, otherwise vi)", " l toggle original line numbers · g/G top/bottom · ←→ horizontal scroll", "", " Settings", " ↑↓/Tab choose field · ←→ cycle theme/keybindings · edit numeric values", " C-s save · Enter advance/save last field · Esc cancel", "", " Cluster load", " L opens a scrollable summary; wide terminals also show the sidebar.", "", " Exit", " q closes a modal or quits the dashboard; C-c quits."].into_iter().map(|text| {
-        if !text.starts_with(' ') && !text.is_empty() { Line::from(Span::styled(text.to_owned(), theme.title())) } else { Line::from(text.to_owned()) }
-    }));
-    lines.extend([
-        Line::default(),
-        Line::from(Span::styled(" Cluster sidebar", theme.title())),
-        Line::from(" b collapse/restore · [ / ] narrow/widen · = automatic width"),
-        Line::from(" Alt+↑/↓ vertical scroll"),
-    ]);
+    let mut lines = vec![Line::from(Span::styled(
+        if version == "dev" {
+            "stoei · local development build".into()
+        } else {
+            format!("stoei · {}", clean(version))
+        },
+        theme.title(),
+    ))];
+    for (heading, entries) in sections {
+        lines.extend([
+            Line::default(),
+            Line::from(Span::styled(heading.to_owned(), theme.title())),
+        ]);
+        lines.extend(
+            entries
+                .iter()
+                .map(|entry| keyed_line(&format!("  {entry}"), theme.text(), theme)),
+        );
+    }
     lines
 }
 
@@ -1618,9 +1721,9 @@ fn modal_area(area: Rect, modal: &Modal) -> Rect {
     let width = (u32::from(area.width) * 85 / 100) as u16;
     let height = (u32::from(area.height) * 85 / 100) as u16;
     let (width, height) = match modal {
-        Modal::Settings(_) => (width.min(66), height.min(17)),
-        Modal::Cancel { .. } => (width.min(54), height.min(11)),
-        Modal::Input { .. } => (width.min(62), height.min(12)),
+        Modal::Settings(_) => (width.min(66), height.min(11)),
+        Modal::Cancel { .. } => (width.min(54), height.min(9)),
+        Modal::Input { .. } => (width.min(62), height.min(8)),
         Modal::Modify(_) => (width.min(80), height),
         _ => (width, height),
     };

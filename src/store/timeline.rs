@@ -39,10 +39,10 @@ pub fn format_compact_timeline(
     let end = format_compact_time(end, today);
     let state = state.to_ascii_uppercase();
     let mut result = if matches!(state.as_str(), "PENDING" | "PD") {
-        format!("{submit} ⏳")
+        format!("{submit} → …")
     } else if matches!(state.as_str(), "RUNNING" | "R") {
         if start.is_empty() {
-            format!("{submit} ⏳")
+            format!("{submit} → …")
         } else {
             format!("{submit} → {start}")
         }

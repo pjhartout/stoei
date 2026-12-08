@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row, Table};
 
@@ -14,7 +15,7 @@ use crate::store::{
     UserPendingStats, UserStats,
 };
 
-use super::format::clean;
+use super::format::{clean, gauge};
 use super::theme::Theme;
 
 const JOB_HEADERS: &[&str] = &[
@@ -104,6 +105,23 @@ const MY_PRIORITY_HEADERS: &[&str] = &[
     "Priority",
     "Breakdown",
 ];
+
+const GAUGE_WIDTH: usize = 4;
+const PERCENT_WIDTH: usize = "100.0%".len();
+
+enum Decoration {
+    Glyph(&'static str),
+    Gauge(f64),
+}
+
+impl Decoration {
+    fn width(&self, value: usize) -> usize {
+        match self {
+            Self::Glyph(_) => value + 2,
+            Self::Gauge(_) => GAUGE_WIDTH + 1 + value.max(PERCENT_WIDTH),
+        }
+    }
+}
 
 pub(super) enum Source<'a> {
     Jobs(&'a [MergedJob]),
@@ -230,6 +248,23 @@ impl Source<'_> {
             Self::Logs(_) if column == 0 => "muted",
             Self::Logs(rows) if column == 1 => log_role(&rows[index].level),
             _ => "",
+        }
+    }
+
+    /// Glyphs and bars are added only when drawing, so filters and sorts see the plain cell text.
+    fn decoration(&self, index: usize, column: usize) -> Option<Decoration> {
+        match self {
+            Self::Jobs(rows) if column == 2 => {
+                Some(Decoration::Glyph(state_glyph(&rows[index].state)))
+            }
+            Self::Nodes(rows) if column == 3 => {
+                Some(Decoration::Gauge(rows[index].cpu_usage_pct()))
+            }
+            Self::Nodes(rows) if column == 5 => {
+                Some(Decoration::Gauge(rows[index].memory_usage_pct()))
+            }
+            Self::Nodes(rows) if column == 7 => rows[index].gpu_usage_pct().map(Decoration::Gauge),
+            _ => None,
         }
     }
 
@@ -394,32 +429,51 @@ impl TableView {
             .enumerate()
             .skip(self.offset)
             .take(self.height);
+        let headers = source.headers();
         let rows = visible.map(|(position, index)| {
             let selected = position == self.cursor && !logs;
+            let background = if !logs && position % 2 == 1 {
+                theme.stripe()
+            } else {
+                theme.background
+            };
+            let row_style = if selected {
+                theme.selection()
+            } else {
+                theme.text().bg(background)
+            };
             let cells = source
                 .cells(*index, today, &self.account_users)
                 .into_iter()
                 .enumerate()
                 .map(|(column, value)| {
-                    Cell::from(Line::from(Span::styled(
+                    let style = if selected {
+                        row_style
+                    } else {
+                        theme.role(source.cell_role(*index, column)).bg(background)
+                    };
+                    let empty = if selected {
+                        row_style
+                    } else {
+                        style.fg(theme.track())
+                    };
+                    let line = decorated_line(
                         clean(&value),
-                        if selected {
-                            theme.selection()
-                        } else {
-                            theme.role(source.cell_role(*index, column))
-                        },
-                    )))
+                        source.decoration(*index, column),
+                        style,
+                        empty,
+                    );
+                    Cell::from(if !logs && right_aligned(headers[column]) {
+                        line.right_aligned()
+                    } else {
+                        line
+                    })
                 });
-            let row = Row::new(cells);
-            if selected {
-                row.style(theme.selection())
-            } else if logs {
-                row.style(theme.text())
-            } else {
-                row
-            }
+            Row::new(cells).style(row_style)
         });
-        let mut table = Table::new(rows, self.column_widths.clone()).column_spacing(1);
+        let mut table = Table::new(rows, self.column_widths.clone())
+            .column_spacing(1)
+            .style(theme.text());
         if !logs {
             table = table.header(table_header(source, self.sort, theme));
         }
@@ -436,9 +490,88 @@ fn table_header(source: &Source<'_>, sort: Option<(usize, bool)>, theme: Theme) 
         } else {
             ""
         };
-        format!("{name}{direction}")
+        let line = Line::from(format!("{name}{direction}"));
+        Cell::from(if right_aligned(name) {
+            line.right_aligned()
+        } else {
+            line
+        })
     }))
     .style(theme.title())
+}
+
+fn decorated_line(
+    value: String,
+    decoration: Option<Decoration>,
+    style: Style,
+    empty: Style,
+) -> Line<'static> {
+    match decoration {
+        Some(Decoration::Glyph(glyph)) => Line::from(vec![
+            Span::styled(format!("{glyph} "), style),
+            Span::styled(value, style),
+        ]),
+        Some(Decoration::Gauge(percent)) => {
+            let mut spans = gauge(percent / 100.0, GAUGE_WIDTH, style, empty).to_vec();
+            spans.push(Span::styled(format!(" {value:>PERCENT_WIDTH$}"), style));
+            Line::from(spans)
+        }
+        None => Line::from(Span::styled(value, style)),
+    }
+}
+
+fn state_glyph(state: &str) -> &'static str {
+    let state = state
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    match state.as_str() {
+        "RUNNING" | "R" | "COMPLETING" | "CG" => "●",
+        "PENDING" | "PD" | "REQUEUED" | "RQ" | "SUSPENDED" | "S" | "PREEMPTED" | "PR"
+        | "CONFIGURING" | "CF" => "◌",
+        "COMPLETED" | "CD" => "✓",
+        "FAILED" | "F" | "TIMEOUT" | "TO" | "NODE_FAIL" | "NF" | "OUT_OF_MEMORY" | "OOM"
+        | "BOOT_FAIL" | "BF" | "DEADLINE" | "DL" => "✗",
+        "CANCELLED" | "CA" | "CANCELED" => "⊘",
+        _ => " ",
+    }
+}
+
+fn right_aligned(header: &str) -> bool {
+    matches!(
+        header,
+        "Time"
+            | "Nodes"
+            | "CPUs"
+            | "CPU%"
+            | "Memory"
+            | "Mem%"
+            | "GPUs"
+            | "GPU%"
+            | "Jobs"
+            | "Memory (GB)"
+            | "Pending Jobs"
+            | "CPUs Requested"
+            | "GPUs Requested"
+            | "Rank"
+            | "FairShare"
+            | "Share%"
+            | "Usage%"
+            | "Usage/Share"
+            | "Users"
+            | "Queue"
+            | "Priority"
+            | "Cluster-wide"
+            | "Age"
+            | "JobSize"
+            | "PartPrio"
+            | "QOSPrio"
+            | "TRES"
+            | "Assoc"
+            | "Site"
+            | "Nice"
+    )
 }
 
 fn log_level(value: &str) -> String {
@@ -688,6 +821,9 @@ fn fitted_widths(
             let width = Line::raw(clean(value))
                 .width()
                 .min(column_limit(source.headers()[column]));
+            let width = source
+                .decoration(index, column)
+                .map_or(width, |decoration| decoration.width(width));
             widths[column] = widths[column].max(width as u16);
         }
     }
@@ -893,6 +1029,59 @@ mod tests {
         }
         let cpu_only = node_cells(&NodeDisplay::default());
         assert_eq!(&cpu_only[6..9], ["N/A", "N/A", "N/A"]);
+    }
+
+    #[test]
+    fn state_glyphs_usage_bars_and_stripes_are_drawn_but_never_filtered_or_sorted() {
+        let today = NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let jobs = ["RUNNING", "FAILED", "CANCELLED by 7"].map(|state| MergedJob {
+            id: state.len().to_string(),
+            state: state.into(),
+            ..Default::default()
+        });
+        let source = Source::Jobs(&jobs);
+        let mut view = TableView {
+            filter: "state:RUNNING".into(),
+            ..Default::default()
+        };
+        view.rebuild(&source, today);
+        assert_eq!(view.indices, [0]);
+        view.filter = "✗".into();
+        view.rebuild(&source, today);
+        assert!(view.indices.is_empty());
+        view.filter.clear();
+        view.sort = Some((2, false));
+        view.rebuild(&source, today);
+        assert_eq!(view.indices, [2, 1, 0]);
+        let buffer = render_table_view(&mut view, &source);
+        let text = buffer_text(&buffer);
+        for expected in ["⊘ CANCELLED by 7", "✗ FAILED", "● RUNNING"] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        let theme = Theme::by_name("nord");
+        assert_eq!(buffer[(1, 1)].bg, theme.selection().bg.unwrap());
+        assert_eq!(buffer[(1, 2)].bg, theme.stripe());
+        assert_eq!(buffer[(1, 3)].bg, theme.background);
+
+        let nodes = [NodeDisplay {
+            cpus_alloc: 16,
+            cpus_total: 64,
+            memory_alloc_gb: 128.0,
+            memory_total_gb: 256.0,
+            ..Default::default()
+        }];
+        let source = Source::Nodes(&nodes);
+        let mut view = TableView {
+            filter: "▰".into(),
+            ..Default::default()
+        };
+        view.rebuild(&source, today);
+        assert!(view.indices.is_empty());
+        view.filter = "cpu%:25.0%".into();
+        view.rebuild(&source, today);
+        let text = buffer_text(&render_table_view(&mut view, &source));
+        assert!(text.contains("▰▱▱▱  25.0%"), "{text}");
+        assert!(text.contains("▰▰▱▱  50.0%"), "{text}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::store::{self, GpuUtilization, JobUsage};
@@ -37,6 +37,33 @@ pub(super) fn clean(value: &str) -> String {
         }
     }
     out
+}
+
+/// Draws `fraction` of `width` segments filled. Any nonzero load shows at least one filled
+/// segment and anything short of full leaves one empty, so the bar never rounds away a state.
+pub(super) fn gauge(
+    fraction: f64,
+    width: usize,
+    filled: Style,
+    empty: Style,
+) -> [Span<'static>; 2] {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut count = (fraction * width as f64).round() as usize;
+    if fraction > 0.0 {
+        count = count.max(1);
+    }
+    if fraction < 1.0 {
+        count = count.min(width.saturating_sub(1));
+    }
+    let count = count.min(width);
+    [
+        Span::styled("▰".repeat(count), filled),
+        Span::styled("▱".repeat(width - count), empty),
+    ]
 }
 
 pub(super) fn bytes(value: u64) -> String {

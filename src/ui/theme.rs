@@ -118,21 +118,29 @@ impl Theme {
             .add_modifier(Modifier::BOLD)
     }
     pub fn selection(self) -> Style {
-        let background = match (self.accent, self.border) {
-            (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => Color::Rgb(
-                ((u16::from(r1) + u16::from(r2)) / 2) as u8,
-                ((u16::from(g1) + u16::from(g2)) / 2) as u8,
-                ((u16::from(b1) + u16::from(b2)) / 2) as u8,
-            ),
-            _ => self.border,
-        };
-        self.text().bg(background).add_modifier(Modifier::BOLD)
+        self.text()
+            .bg(mix(self.accent, self.border, 50))
+            .add_modifier(Modifier::BOLD)
+    }
+    /// Empty gauge segments; the border colour vanishes on near-black backgrounds.
+    pub fn track(self) -> Color {
+        mix(self.subtle, self.background, 60)
+    }
+    pub fn stripe(self) -> Color {
+        mix(self.background, self.text, 6)
+    }
+    /// Pushes a colour halfway to the background so a modal stands out from the screen behind it.
+    pub fn dimmed(self, color: Color) -> Color {
+        mix(color, self.background, 50)
+    }
+    pub fn key(self) -> Style {
+        self.text().fg(self.accent_alt).add_modifier(Modifier::BOLD)
     }
     pub fn bar(self) -> Style {
         self.subtle().bg(self.border)
     }
     pub fn bar_key(self) -> Style {
-        self.bar().fg(self.accent_alt).add_modifier(Modifier::BOLD)
+        self.key().bg(self.border)
     }
     pub fn role(self, role: &str) -> Style {
         let color = match role {
@@ -143,6 +151,17 @@ impl Theme {
             _ => self.text,
         };
         self.text().fg(color)
+    }
+}
+
+fn mix(from: Color, to: Color, percent: u16) -> Color {
+    let channel =
+        |a: u8, b: u8| ((u16::from(a) * (100 - percent) + u16::from(b) * percent) / 100) as u8;
+    match (from, to) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            Color::Rgb(channel(r1, r2), channel(g1, g2), channel(b1, b2))
+        }
+        _ => from,
     }
 }
 

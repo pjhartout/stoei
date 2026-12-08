@@ -8,8 +8,10 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use crate::store::{self, Section, State, Store};
 
 use super::Ui;
-use super::format::clean;
+use super::format::{clean, gauge};
 use super::theme::Theme;
+
+const GAUGE_MAX_WIDTH: usize = 40;
 
 #[derive(Default)]
 pub(super) struct Sidebar {
@@ -75,7 +77,7 @@ impl Ui {
 pub(super) fn render_sidebar(
     frame: &mut Frame<'_>,
     area: Rect,
-    lines: Vec<Line<'static>>,
+    store: &Store,
     state: &mut Sidebar,
     theme: Theme,
 ) {
@@ -93,6 +95,7 @@ pub(super) fn render_sidebar(
         ratatui::layout::Constraint::Length(1),
     ])
     .areas(inner);
+    let lines = lines(store, theme, usize::from(body.width));
     frame.render_widget(Paragraph::new("Cluster Load").style(theme.title()), title);
     frame.render_widget(
         Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.subtle()),
@@ -116,10 +119,10 @@ pub(super) fn render_sidebar(
     );
 }
 
-pub(super) fn lines(store: &Store, theme: Theme) -> Vec<Line<'static>> {
+pub(super) fn lines(store: &Store, theme: Theme, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if store.has_data(Section::Nodes) {
-        node_lines(store, theme, &mut lines);
+        node_lines(store, theme, width.min(GAUGE_MAX_WIDTH), &mut lines);
     } else {
         lines.push(section_status(store, Section::Nodes, "cluster", theme));
         lines.push(Line::default());
@@ -143,7 +146,7 @@ fn section_status(store: &Store, section: Section, name: &str, theme: Theme) -> 
     Line::from(Span::styled(text, style))
 }
 
-fn node_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {
+fn node_lines(store: &Store, theme: Theme, width: usize, lines: &mut Vec<Line<'static>>) {
     let stats = store.cluster_stats();
     match store.meta(Section::Nodes).state {
         State::Loading => lines.push(Line::from(Span::styled(
@@ -170,13 +173,20 @@ fn node_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {
             theme.subtle(),
         ));
     }
-    lines.extend([nodes, Line::default(), heading("CPUs:", theme)]);
-    lines.push(free_line(
-        stats.total_cpus.saturating_sub(stats.allocated_cpus),
-        stats.total_cpus,
-        theme,
-    ));
-    lines.extend([Line::default(), heading("Memory:", theme)]);
+    let free_cpus = stats.total_cpus.saturating_sub(stats.allocated_cpus);
+    lines.extend([
+        nodes,
+        gauge_or_spacer(
+            stats.free_nodes as f64,
+            stats.total_nodes as f64,
+            width,
+            theme,
+        ),
+        heading("CPUs:", theme),
+        free_line(free_cpus, stats.total_cpus, theme),
+        gauge_or_spacer(free_cpus as f64, stats.total_cpus as f64, width, theme),
+        heading("Memory:", theme),
+    ]);
     let free = (stats.total_memory_gb - stats.allocated_memory_gb).max(0.0);
     let pair = if stats.total_memory_gb >= 1024.0 {
         format!(
@@ -187,9 +197,11 @@ fn node_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {
     } else {
         format!("{free:.0}/{:.0} GB free (", stats.total_memory_gb)
     };
-    lines.push(free_percent_line(pair, free, stats.total_memory_gb, theme));
-    lines.push(Line::default());
-    gpu_lines(store, theme, lines);
+    lines.extend([
+        free_percent_line(pair, free, stats.total_memory_gb, theme),
+        gauge_or_spacer(free, stats.total_memory_gb, width, theme),
+    ]);
+    gpu_lines(store, theme, width, lines);
 }
 
 fn heading(text: &str, theme: Theme) -> Line<'static> {
@@ -209,36 +221,50 @@ fn free_line(free: u64, total: u64, theme: Theme) -> Line<'static> {
 }
 
 fn free_percent_line(prefix: String, free: f64, total: f64, theme: Theme) -> Line<'static> {
-    let known = total.is_finite() && total > 0.0 && free.is_finite();
-    let percent = if known {
-        (free / total * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let role = if !known {
-        "muted"
-    } else if percent >= 50.0 {
-        "success"
-    } else if percent >= 25.0 {
-        "warning"
-    } else {
-        "error"
-    };
+    let percent = free_percent(free, total);
     Line::from(vec![
         Span::styled(prefix, theme.text()),
         Span::styled(
-            if known {
-                format!("{percent:.1}%")
-            } else {
-                "n/a".into()
-            },
-            theme.role(role),
+            percent.map_or_else(|| "n/a".into(), |percent| format!("{percent:.1}%")),
+            theme.role(free_role(percent)),
         ),
         Span::styled(")", theme.text()),
     ])
 }
 
-fn gpu_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {
+fn free_percent(free: f64, total: f64) -> Option<f64> {
+    (total.is_finite() && total > 0.0 && free.is_finite())
+        .then(|| (free / total * 100.0).clamp(0.0, 100.0))
+}
+
+fn free_role(percent: Option<f64>) -> &'static str {
+    match percent {
+        None => "muted",
+        Some(percent) if percent >= 50.0 => "success",
+        Some(percent) if percent >= 25.0 => "warning",
+        Some(_) => "error",
+    }
+}
+
+/// Fills the allocated share in the colour of the free percentage shown above it. The bar also
+/// separates sections, so a stat without one gets a blank line instead.
+fn gauge_or_spacer(free: f64, total: f64, width: usize, theme: Theme) -> Line<'static> {
+    free_percent(free, total)
+        .filter(|_| width > 0)
+        .map_or_else(Line::default, |percent| {
+            Line::from(
+                gauge(
+                    1.0 - percent / 100.0,
+                    width,
+                    theme.role(free_role(Some(percent))),
+                    theme.text().fg(theme.track()),
+                )
+                .to_vec(),
+            )
+        })
+}
+
+fn gpu_lines(store: &Store, theme: Theme, width: usize, lines: &mut Vec<Line<'static>>) {
     let stats = store.cluster_stats();
     if stats.gpus.total == 0 {
         return;
@@ -275,8 +301,23 @@ fn gpu_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {
             ));
         }
         lines.push(line);
+        if counts.unknown == 0 {
+            lines.push(gauge_or_spacer(
+                free as f64,
+                counts.total as f64,
+                width,
+                theme,
+            ));
+        }
     }
-    lines.push(Line::default());
+    if stats
+        .gpus_by_type
+        .values()
+        .last()
+        .is_some_and(|counts| counts.unknown > 0)
+    {
+        lines.push(Line::default());
+    }
 }
 
 fn pending_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {

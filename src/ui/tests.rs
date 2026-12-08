@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 
 use crate::store::{Dataset, HistoryJob, HistoryResult, RunningJob, Section};
 
@@ -751,9 +752,11 @@ fn settings_remain_compact_and_keep_the_focused_field_visible() {
     let mut ui = Ui::new(Config::default());
     ui.modals.push(Modal::settings(Config::default()));
     let buffer = render_buffer(&mut ui, &store, 100, 24);
-    assert_eq!(buffer[(17, 3)].symbol(), "╭");
-    assert_eq!(buffer[(82, 19)].symbol(), "╯");
-    assert!(line(&buffer, 7).contains("‹ nord ›"));
+    assert_eq!(buffer[(17, 6)].symbol(), "╭");
+    assert_eq!(buffer[(82, 16)].symbol(), "╯");
+    assert!(line(&buffer, 6).contains("Settings"));
+    assert!(line(&buffer, 8).contains("‹ nord ›"));
+    assert!(line(&buffer, 16).contains("Esc"));
     for (width, height) in [(55, 12), (55, 7), (100, 24)] {
         let mut ui = Ui::new(Config::default());
         ui.modals.push(Modal::settings(Config::default()));
@@ -931,6 +934,88 @@ fn all_tabs_and_modals_render_without_a_terminal_or_scheduler() {
     assert!(text.contains('語'));
     assert!(text.contains("alice"));
     assert!(text.contains("Finished"));
+}
+
+#[test]
+fn overflowing_tables_keep_the_theme_background_and_modals_dim_all_but_toasts() {
+    let store = populated_store();
+    let mut ui = Ui::new(Config::default());
+    ui.observe_data(&store);
+    for tab in ['1', '2', '3', '4', '5'] {
+        ui.handle_key(key(KeyCode::Char(tab)), &store);
+        assert!(!has_terminal_background(&render_buffer(
+            &mut ui, &store, 60, 20
+        )));
+    }
+    ui.handle_key(key(KeyCode::Char('1')), &store);
+    ui.notify("Saved settings".into());
+    let plain = render_buffer(&mut ui, &store, 60, 20);
+    ui.modals.push(Modal::help());
+    let dimmed = render_buffer(&mut ui, &store, 60, 20);
+    let toast = (0..20)
+        .find(|&row| line(&plain, row).contains("Saved settings"))
+        .expect("toast row");
+    let theme = theme::Theme::by_name(&ui.config().theme);
+    assert_eq!(dimmed[(0, toast)], plain[(0, toast)]);
+    assert_eq!(dimmed[(0, 19)].bg, theme.dimmed(plain[(0, 19)].bg));
+    assert!(!has_terminal_background(&dimmed));
+}
+
+#[test]
+fn gauges_and_border_hints_leave_room_for_sidebar_queue_and_cancel_buttons() {
+    let mut store = populated_store();
+    apply_test_data(
+        &mut store,
+        Dataset::Nodes(vec![store::Node {
+            name: "gpu001".into(),
+            state: "MIXED".into(),
+            cpu_alloc: "32".into(),
+            alloc_mem: "32768".into(),
+            cfg_tres: "cpu=64,mem=64G,gres/gpu=4".into(),
+            alloc_tres: "cpu=32,mem=32G,gres/gpu=2".into(),
+            gres: "gpu:a100:4".into(),
+            ..idle_node()
+        }]),
+    );
+    apply_test_data(
+        &mut store,
+        Dataset::AllUsersJobs(
+            ["cpu", "gpu"]
+                .map(|partition| store::AllUsersJob {
+                    id: partition.len().to_string(),
+                    user: "bob".into(),
+                    partition: partition.into(),
+                    state: "PENDING".into(),
+                    tres: "cpu=4,mem=8G,node=1".into(),
+                    ..Default::default()
+                })
+                .into(),
+        ),
+    );
+    let mut ui = Ui::new(Config::default());
+    ui.observe_data(&store);
+    let text = render(&mut ui, &store, 120, 24);
+    for expected in ["▰", "Pending:", "cpu 1j", "gpu 1j"] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    for id in ["8812345", "8812345_[0-999999%16]"] {
+        ui.modals.push(Modal::cancel(id.into()));
+        let text = render(&mut ui, &store, 55, 24);
+        assert!(text.contains("Yes") && text.contains("No"), "{id}");
+        ui.modals.pop();
+    }
+}
+
+/// Ratatui resets the hidden second half of a wide glyph and never draws it, so it is skipped.
+fn has_terminal_background(buffer: &ratatui::buffer::Buffer) -> bool {
+    let area = buffer.area;
+    (area.top()..area.bottom()).any(|y| {
+        (area.left()..area.right()).any(|x| {
+            buffer[(x, y)].bg == Color::Reset
+                && (x == area.left()
+                    || ratatui::text::Span::raw(buffer[(x - 1, y)].symbol()).width() < 2)
+        })
+    })
 }
 
 #[test]
