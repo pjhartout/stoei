@@ -455,7 +455,7 @@ fn log_level(value: &str) -> String {
 fn log_role(value: &str) -> &'static str {
     match clean(value).trim().to_ascii_uppercase().as_str() {
         "INFO" | "SUCCESS" => "success",
-        "WARNING" => "warning",
+        "WARN" | "WARNING" => "warning",
         "ERROR" | "CRITICAL" => "error",
         "DEBUG" => "muted",
         _ => "",
@@ -1062,7 +1062,7 @@ mod tests {
     fn log_lines_fill_the_view_without_headers_or_selection_and_keep_level_colors() {
         let logs: Vec<_> = [
             ("info", "first"),
-            ("SUCCESS", "second"),
+            ("WARN", "second"),
             ("ERROR", "third"),
             ("CRITICAL", "fourth"),
         ]
@@ -1081,17 +1081,18 @@ mod tests {
         let initial = render_table_view(&mut view, &source);
         let text = buffer_text(&initial);
         assert!(text.starts_with("12:00:01 [  INFO  ] first"));
-        assert!(text.contains("[SUCCESS ] second"));
+        assert!(text.contains("[  WARN  ] second"));
         assert!(text.contains("[ ERROR  ] third"));
         assert!(text.contains("12:00:04 [CRITICAL] fourth"));
         assert!(!text.contains("Message"));
+        assert_eq!(log_role("SUCCESS"), "success");
+        assert_eq!(log_role("WARNING"), "warning");
         let theme = Theme::by_name("nord");
-        for y in 0..4 {
+        let expected_colors = [theme.success, theme.warning, theme.error, theme.error];
+        for (y, expected_fg) in expected_colors.into_iter().enumerate() {
+            let y = y as u16;
             assert_eq!(initial.cell((0, y)).unwrap().fg, theme.subtle);
-            assert_eq!(
-                initial.cell((10, y)).unwrap().fg,
-                if y < 2 { theme.success } else { theme.error }
-            );
+            assert_eq!(initial.cell((10, y)).unwrap().fg, expected_fg);
             assert_eq!(initial.cell((20, y)).unwrap().fg, theme.text);
             assert_eq!(initial.cell((79, y)).unwrap().bg, theme.background);
         }

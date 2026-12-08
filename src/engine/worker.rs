@@ -6,6 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config;
+use crate::paths;
 use crate::slurm::Client;
 use crate::store::{Dataset, JobDetail, Section, is_pending_state, is_terminal_state};
 use crate::ui::{ActionResult, Effect, JobSnapshot};
@@ -24,6 +25,7 @@ pub enum Work {
     Completed(String),
     Available,
     Latest,
+    CleanupLegacyLogs(PathBuf),
 }
 
 pub struct Workers {
@@ -103,6 +105,7 @@ impl Workers {
                     | Section::PriorityConfig,
                 ..
             } | Work::Latest
+                | Work::CleanupLegacyLogs(_)
                 | Work::Action(Effect::FetchLog { .. })
                 | Work::Action(Effect::FetchGpu { .. })
         );
@@ -166,6 +169,7 @@ fn perform(
         Work::Completed(id) => Event::Completed(client.completed_job_record(&id)),
         Work::Available => Event::Available(client.available()),
         Work::Latest => Event::Latest(ReleaseClient::default().latest_cached_with_cancel(stopped)),
+        Work::CleanupLegacyLogs(dir) => Event::LegacyLogsCleaned(paths::cleanup_legacy_logs(&dir)),
     })
 }
 

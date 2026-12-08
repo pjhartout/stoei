@@ -287,6 +287,21 @@ pub fn run_with_cancel(
     output: &mut impl Write,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    let result = apply_update(current, output, cancelled);
+    if !cancelled.load(Ordering::Relaxed) {
+        let cleanup_result = clean_legacy_logs_for_update(output);
+        if result.is_ok() {
+            cleanup_result?;
+        }
+    }
+    result
+}
+
+fn apply_update(
+    current: &str,
+    output: &mut impl Write,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     let client = ReleaseClient::default();
     let latest = client.latest_with_cancel(cancelled)?;
     writeln!(output, "current {current} → latest {latest}").map_err(|err| err.to_string())?;
@@ -301,8 +316,32 @@ pub fn run_with_cancel(
     writeln!(output, "updated {} ✓ checksum", executable.display()).map_err(|err| err.to_string())
 }
 
+fn clean_legacy_logs_for_update(output: &mut impl Write) -> Result<(), String> {
+    let Ok(data_dir) = paths::data_dir() else {
+        return Ok(());
+    };
+    report_legacy_cleanup(&paths::cleanup_legacy_logs(&data_dir), output)
+}
+
+fn report_legacy_cleanup(
+    outcome: &paths::LegacyCleanup,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    if let Some(summary) = outcome.summary() {
+        writeln!(output, "{summary}").map_err(|err| err.to_string())?;
+    }
+    for error in &outcome.errors {
+        writeln!(output, "warning: could not clean legacy files: {error}")
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs::FileTimes;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
 
     #[test]
@@ -388,5 +427,41 @@ mod tests {
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gzip.write_all(&tar).unwrap();
         assert_eq!(extract_binary(&gzip.finish().unwrap()).unwrap(), b"exe");
+    }
+
+    #[test]
+    fn update_cleanup_clears_legacy_logs_and_keeps_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("stoei");
+        let now: SystemTime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::create_dir_all(data.join("logs")).unwrap();
+        fs::write(data.join("logs/stoei_2026-06-23.log"), "old").unwrap();
+        fs::write(data.join("jobs.jsonl"), "{\"ID\":\"1\"}\n").unwrap();
+
+        let mut output = Vec::new();
+        let outcome = paths::cleanup_legacy_logs_at(&data, now, Duration::from_secs(3600));
+        report_legacy_cleanup(&outcome, &mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "cleared legacy logs\n");
+        assert!(!data.join("logs").exists());
+        assert!(data.join("jobs.jsonl").exists());
+
+        let stale = data.join("jobs-old.tmp");
+        fs::File::create(&stale)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(now - Duration::from_secs(7200)))
+            .unwrap();
+        let mut stale_out = Vec::new();
+        let stale_outcome = paths::cleanup_legacy_logs_at(&data, now, Duration::from_secs(3600));
+        report_legacy_cleanup(&stale_outcome, &mut stale_out).unwrap();
+        assert_eq!(
+            String::from_utf8(stale_out).unwrap(),
+            "cleared 1 stale journal temp file\n"
+        );
+        assert!(!stale.exists());
+
+        let mut empty_out = Vec::new();
+        let empty = paths::cleanup_legacy_logs_at(&data, now, Duration::from_secs(3600));
+        report_legacy_cleanup(&empty, &mut empty_out).unwrap();
+        assert!(empty_out.is_empty());
     }
 }

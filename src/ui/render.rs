@@ -33,11 +33,13 @@ impl Ui {
             );
             return;
         }
+        let max_toast_rows = usize::from(frame.area().height.saturating_sub(4)).min(4);
+        let toasts = self.toast_lines(usize::from(frame.area().width), max_toast_rows, theme);
         let [tabs, rule, body, toast_area, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(self.toasts.len().min(3) as u16),
+            Constraint::Length(toasts.len() as u16),
             Constraint::Length(1),
         ])
         .areas(frame.area());
@@ -62,18 +64,6 @@ impl Ui {
             };
             self.render_main(frame, main, store, theme);
         }
-        let toasts: Vec<_> = self
-            .toasts
-            .iter()
-            .rev()
-            .take(3)
-            .map(|toast| {
-                Line::from(Span::styled(
-                    format!(" {}", toast.text),
-                    theme.role("warning"),
-                ))
-            })
-            .collect();
         frame.render_widget(Paragraph::new(toasts), toast_area);
         self.render_footer(frame, footer, store, status, theme);
         if let Some(modal) = self.modals.last_mut() {
@@ -86,6 +76,55 @@ impl Ui {
                 status.version,
             );
         }
+    }
+
+    fn toast_lines(&self, width: usize, max_rows: usize, theme: Theme) -> Vec<Line<'static>> {
+        if max_rows == 0 || self.toasts.is_empty() {
+            return Vec::new();
+        }
+        let storage: Vec<_> = self
+            .toasts
+            .iter()
+            .rev()
+            .filter(|toast| toast.storage_full)
+            .take(super::MAX_STORAGE_FULL_TOASTS)
+            .collect();
+        let normal_limit = 3usize.saturating_sub(storage.len());
+        let normal: Vec<_> = self
+            .toasts
+            .iter()
+            .rev()
+            .filter(|toast| !toast.storage_full)
+            .take(normal_limit)
+            .collect();
+        let normal_reserved = normal.len().min(max_rows);
+        let storage_budget = max_rows.saturating_sub(normal_reserved);
+        let content_width = width.saturating_sub(1).max(1);
+        let mut lines = Vec::new();
+        for (index, toast) in storage.iter().enumerate() {
+            let remaining = storage_budget.saturating_sub(lines.len());
+            if remaining == 0 {
+                break;
+            }
+            let left = storage.len() - index - 1;
+            let limit = remaining.saturating_sub(left).clamp(1, 2);
+            for chunk in wrap_words(&toast.text, content_width, limit) {
+                lines.push(Line::from(Span::styled(
+                    format!(" {chunk}"),
+                    theme.role("error"),
+                )));
+            }
+        }
+        for toast in normal
+            .into_iter()
+            .take(max_rows.saturating_sub(lines.len()))
+        {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", toast.text),
+                theme.role("warning"),
+            )));
+        }
+        lines
     }
 
     fn render_tabs(

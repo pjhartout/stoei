@@ -15,7 +15,8 @@ A terminal UI for monitoring Slurm jobs. It auto-refreshes, summarizes jobs, nod
 - On-demand per-GPU utilization and VRAM snapshots (`v` in job details)
 - Tabs for Jobs, Nodes, Users, Priority, and Logs — the Logs tab records every
   Slurm command stoei runs (with size and timing), fetch failures and
-  recoveries, and the feedback from your own actions
+  recoveries, and the feedback from your own actions, kept in memory up to
+  128 KiB and 1 hour (old entries expire automatically)
 - Resizable, collapsible cluster-load sidebar: free vs. allocated nodes/CPU/memory/GPU, and the pending queue
 - Quick filtering (`/`), sorting (`o`), and job cancellation (`c`)
 - Job modification from the detail view (`m`): array throttle, partition, time
@@ -108,8 +109,9 @@ check for updates in the background on each launch and hourly while the TUI is
 open. When a newer version is available, a ✦ badge appears in the footer
 beside the `stoei update` command. If a check fails, stoei can still show the
 last release it found. Local `dev` builds skip automatic checks.
-The update command also upgrades existing Go installations to Rust releases.
-Restart stoei after updating to use the new binary.
+The update command also upgrades existing Go installations to Rust releases and
+removes legacy on-disk log directories and stale journal temp files (launch and
+`stoei reset` also clear them). Restart stoei after updating to use the new binary.
 
 Run `stoei preview-update` to print a sample dashboard with the badge in your
 terminal's current width and theme. The preview works offline.

@@ -24,6 +24,9 @@ use table::{Source, TableView};
 
 const CACHE_CAPACITY: usize = 64;
 const TOAST_CAPACITY: usize = 4;
+const MAX_STORAGE_FULL_TOASTS: usize = 2;
+const TOAST_TTL: Duration = Duration::from_secs(20);
+const STORAGE_FULL_TOAST_TTL: Duration = Duration::from_secs(120);
 const INPUT_LIMIT: usize = 4096;
 
 /// A queued read stays valid while its requesting view owns this particular request.
@@ -153,7 +156,9 @@ struct CachedDetail {
 
 struct Toast {
     text: String,
+    section: Option<String>,
     expires: Instant,
+    storage_full: bool,
 }
 
 pub struct Ui {
@@ -200,6 +205,9 @@ impl Ui {
     pub fn history_visible(&self) -> bool {
         self.active == 0
     }
+    pub fn logs_visible(&self) -> bool {
+        self.active == 4
+    }
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -244,19 +252,93 @@ impl Ui {
         self.notify_at(message, Instant::now());
     }
 
+    pub fn notify_section(&mut self, section: &str, message: String) {
+        self.notify_section_at(Some(section), message, Instant::now());
+    }
+
     pub fn notify_at(&mut self, message: String, now: Instant) {
-        if self.toasts.len() == TOAST_CAPACITY {
-            self.toasts.pop_front();
+        self.notify_section_at(None, message, now);
+    }
+
+    fn notify_section_at(&mut self, section: Option<&str>, message: String, now: Instant) {
+        let cleaned = format::clean(&message);
+        let cause = storage_full_cause(&cleaned);
+        let storage_full = cause.is_some();
+        let section = section.map(ToOwned::to_owned).or_else(|| {
+            storage_full
+                .then(|| {
+                    cleaned
+                        .split_once(':')
+                        .map(|(prefix, _)| prefix.trim().to_owned())
+                        .filter(|prefix| !prefix.is_empty())
+                })
+                .flatten()
+        });
+        let text = match cause {
+            Some(cause) => format_storage_full_toast(&cleaned, cause),
+            None => cleaned,
+        };
+        let expires = now
+            + if storage_full {
+                STORAGE_FULL_TOAST_TTL
+            } else {
+                TOAST_TTL
+            };
+        if storage_full
+            && let Some(existing) = self.toasts.iter_mut().find(|toast| {
+                toast.storage_full
+                    && (toast.text == text || (section.is_some() && toast.section == section))
+            })
+        {
+            existing.text = text;
+            existing.expires = expires;
+            return;
+        }
+        if storage_full {
+            let storage_count = self
+                .toasts
+                .iter()
+                .filter(|toast| toast.storage_full)
+                .count();
+            if storage_count >= MAX_STORAGE_FULL_TOASTS {
+                if let Some(index) = self.toasts.iter().position(|toast| toast.storage_full) {
+                    self.toasts.remove(index);
+                }
+            } else if self.toasts.len() == TOAST_CAPACITY
+                && let Some(index) = self.toasts.iter().position(|toast| !toast.storage_full)
+            {
+                self.toasts.remove(index);
+            }
+        } else if self.toasts.len() == TOAST_CAPACITY
+            && let Some(index) = self.toasts.iter().position(|toast| !toast.storage_full)
+        {
+            self.toasts.remove(index);
         }
         self.toasts.push_back(Toast {
-            text: format::clean(&message),
-            expires: now + Duration::from_secs(20),
+            text,
+            section,
+            expires,
+            storage_full,
         });
         debug_assert!(self.toasts.len() <= TOAST_CAPACITY);
+        debug_assert!(
+            self.toasts
+                .iter()
+                .filter(|toast| toast.storage_full)
+                .count()
+                <= MAX_STORAGE_FULL_TOASTS
+        );
+    }
+
+    pub fn clear_storage_errors_for(&mut self, section: &str) -> bool {
+        let before = self.toasts.len();
+        self.toasts
+            .retain(|toast| !(toast.storage_full && toast.section.as_deref() == Some(section)));
+        before != self.toasts.len()
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.toasts.front().map(|toast| toast.expires)
+        self.toasts.iter().map(|toast| toast.expires).min()
     }
 
     pub fn expire(&mut self, now: Instant) -> bool {
@@ -730,13 +812,53 @@ impl Ui {
             }
         }
         if self.active == 4
-            && let Some((revision, rows)) = status.logs.snapshot_since(self.log_revision)
+            && let Some((revision, rows)) =
+                status.logs.snapshot_since(self.log_revision, status.now)
         {
             self.log_revision = revision;
             self.log_snapshot = rows;
             self.tables[7].rebuild(&Source::Logs(&self.log_snapshot), self.today);
         }
         self.render_frame(frame, store, status);
+    }
+}
+
+fn storage_full_cause(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("no space left") || lower.contains("enospc") {
+        Some("No space left on device")
+    } else if lower.contains("disk quota exceeded") || lower.contains("edquot") {
+        Some("Disk quota exceeded")
+    } else if lower.contains("disk full") || lower.contains("storage full") {
+        Some("Disk full")
+    } else {
+        None
+    }
+}
+
+fn is_storage_full_error(message: &str) -> bool {
+    storage_full_cause(message).is_some()
+}
+
+fn format_storage_full_toast(cleaned: &str, cause: &str) -> String {
+    let lower = cleaned.to_ascii_lowercase();
+    let trimmed = [
+        "no space left on device",
+        "no space left",
+        "disk quota exceeded",
+        "disk full",
+        "storage full",
+    ]
+    .iter()
+    .filter_map(|needle| lower.find(needle))
+    .min()
+    .map_or(cleaned, |index| {
+        cleaned[..index].trim_end_matches([':', ' ', '-', '·'])
+    });
+    if trimmed.is_empty() {
+        format!("Storage full ({cause})")
+    } else {
+        format!("Storage full ({cause}) · {trimmed}")
     }
 }
 
