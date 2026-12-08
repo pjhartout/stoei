@@ -217,7 +217,17 @@ fn render(ui: &mut Ui, store: &Store, width: u16, height: u16) -> String {
 }
 
 fn render_buffer(ui: &mut Ui, store: &Store, width: u16, height: u16) -> ratatui::buffer::Buffer {
-    render_buffer_with_release(ui, store, width, height, "dev", None)
+    render_buffer_at_frame(ui, store, width, height, 0)
+}
+
+fn render_buffer_at_frame(
+    ui: &mut Ui,
+    store: &Store,
+    width: u16,
+    height: u16,
+    animation_frame: usize,
+) -> ratatui::buffer::Buffer {
+    render_buffer_with_options(ui, store, width, height, "dev", None, animation_frame)
 }
 
 fn render_buffer_with_release(
@@ -227,6 +237,18 @@ fn render_buffer_with_release(
     height: u16,
     version: &str,
     update_available: Option<&str>,
+) -> ratatui::buffer::Buffer {
+    render_buffer_with_options(ui, store, width, height, version, update_available, 0)
+}
+
+fn render_buffer_with_options(
+    ui: &mut Ui,
+    store: &Store,
+    width: u16,
+    height: u16,
+    version: &str,
+    update_available: Option<&str>,
+    animation_frame: usize,
 ) -> ratatui::buffer::Buffer {
     let logs = LogRing::default();
     let status = RuntimeStatus {
@@ -239,6 +261,7 @@ fn render_buffer_with_release(
             .meta(Section::RunningJobs)
             .last_updated
             .unwrap_or_else(Instant::now),
+        animation_frame,
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
@@ -1383,6 +1406,7 @@ fn logs_tab_drops_expired_entries_and_preserves_styling() {
             logs: &logs,
             today: NaiveDate::from_ymd_opt(2026, 9, 30).unwrap(),
             now: at,
+            animation_frame: 0,
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         terminal
@@ -1651,4 +1675,161 @@ fn sidebar_shortcuts_remain_literal_filter_text_in_both_key_presets() {
             "789"
         );
     }
+}
+
+#[test]
+fn loading_states_animate_across_frames_and_stop_when_settled() {
+    let mut store = Store::new();
+    store.user = "alice".into();
+    let mut ui = Ui::new(Config::default());
+    assert!(ui.is_loading(&store, false));
+    assert!(!ui.is_loading(&store, true));
+
+    let frame0 = render_buffer_at_frame(&mut ui, &store, 120, 24, 0);
+    let frame1 = render_buffer_at_frame(&mut ui, &store, 120, 24, 1);
+    assert!(!has_terminal_background(&frame0));
+    assert!(!has_terminal_background(&frame1));
+    let text0 = (0..frame0.area.height)
+        .map(|row| line(&frame0, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text1 = (0..frame1.area.height)
+        .map(|row| line(&frame1, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text0.contains("⠋ Loading…"));
+    assert!(text1.contains("⠙ Loading…"));
+    assert!(text0.contains("⠋ Loading cluster…"));
+    assert!(text1.contains("⠙ Loading cluster…"));
+    assert!(text0.contains("▰▰"));
+    assert_ne!(text0, text1);
+
+    let running = store.begin(Section::RunningJobs);
+    let loading0 = line(&render_buffer_at_frame(&mut ui, &store, 120, 24, 0), 23);
+    let loading1 = line(&render_buffer_at_frame(&mut ui, &store, 120, 24, 1), 23);
+    assert!(loading0.contains("⠋ Refreshing…"));
+    assert!(loading1.contains("⠙ Refreshing…"));
+    let tab0 = line(&render_buffer_at_frame(&mut ui, &store, 120, 24, 0), 0);
+    let tab1 = line(&render_buffer_at_frame(&mut ui, &store, 120, 24, 1), 0);
+    assert!(tab0.contains("1 Jobs ⠋"));
+    assert!(tab1.contains("1 Jobs ⠙"));
+
+    let now = Instant::now();
+    store.apply(
+        Section::RunningJobs,
+        running,
+        Ok(Dataset::RunningJobs(Vec::new())),
+        now,
+    );
+    apply_test_data(&mut store, Dataset::Nodes(vec![idle_node()]));
+    apply_test_data(&mut store, Dataset::AllUsersJobs(Vec::new()));
+    assert!(!ui.is_loading(&store, false));
+
+    let effects = ui.handle_key(key(KeyCode::Char('i')), &store);
+    assert!(effects.is_empty());
+    assert!(!ui.is_loading(&store, false));
+    ui.modals.pop();
+
+    ui.modals
+        .push(Modal::node(ViewRead::default(), "gpu001".into()));
+    assert!(ui.is_loading(&store, false));
+    let modal0 = render_buffer_at_frame(&mut ui, &store, 100, 24, 0);
+    let modal1 = render_buffer_at_frame(&mut ui, &store, 100, 24, 1);
+    let mtext0 = (0..modal0.area.height)
+        .map(|row| line(&modal0, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mtext1 = (0..modal1.area.height)
+        .map(|row| line(&modal1, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(mtext0.contains("⠋ Loading…"));
+    assert!(mtext1.contains("⠙ Loading…"));
+    assert!(mtext0.contains("▰▰"));
+    assert_ne!(mtext0, mtext1);
+}
+
+#[test]
+fn header_job_pill_sidebar_border_scrollbars_gpu_gauges_and_danger_cancel_render_cleanly() {
+    let mut store = populated_store();
+    apply_test_data(
+        &mut store,
+        Dataset::RunningJobs(vec![
+            RunningJob {
+                id: "1".into(),
+                name: "run".into(),
+                state: "RUNNING".into(),
+                ..Default::default()
+            },
+            RunningJob {
+                id: "2".into(),
+                name: "wait".into(),
+                state: "PENDING".into(),
+                ..Default::default()
+            },
+        ]),
+    );
+    apply_test_data(&mut store, Dataset::Nodes(vec![idle_node()]));
+    let mut ui = Ui::new(Config::default());
+    ui.observe_data(&store);
+    let buffer = render_buffer(&mut ui, &store, 120, 14);
+    assert!(!has_terminal_background(&buffer));
+    let top = line(&buffer, 0);
+    assert!(top.contains("● 1") && top.contains("◌ 1"), "{top}");
+    let border_top = line(&buffer, 2);
+    assert!(border_top.contains("Cluster Load"), "{border_top}");
+    let border_bottom = line(&buffer, 12);
+    assert!(border_bottom.contains("Alt+↑/↓ scroll"), "{border_bottom}");
+
+    ui.modals.push(Modal::help());
+    let help = render_buffer(&mut ui, &store, 100, 16);
+    assert!(!has_terminal_background(&help));
+    let help_text = (0..help.area.height)
+        .map(|row| line(&help, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(help_text.contains('┃'), "missing help scrollbar");
+    ui.modals.pop();
+
+    let theme = theme::Theme::by_name(&ui.config().theme);
+    ui.modals.push(Modal::Cancel {
+        id: "123".into(),
+        yes: true,
+    });
+    let cancel = render_buffer(&mut ui, &store, 80, 16);
+    assert!(!has_terminal_background(&cancel));
+    let (yes_x, yes_y) = (0..cancel.area.height)
+        .find_map(|row| {
+            line(&cancel, row)
+                .find("Yes")
+                .map(|col| (line(&cancel, row)[..col].chars().count() as u16, row))
+        })
+        .expect("Yes button");
+    assert_eq!(cancel[(yes_x, yes_y)].bg, theme.error);
+    ui.modals.pop();
+
+    ui.modals.push(Modal::Gpu(gpu::GpuView {
+        read: ViewRead::default(),
+        id: "1".into(),
+        snapshot: Some(store::GpuSnapshot {
+            devices: vec![store::GpuDevice {
+                node: "gpu001".into(),
+                index: 0,
+                uuid: String::new(),
+                name: "NVIDIA H100".into(),
+                utilization_percent: Some(75.0),
+                memory_used_bytes: Some(40 << 30),
+                memory_total_bytes: Some(80 << 30),
+            }],
+            warnings: Vec::new(),
+        }),
+        loading: false,
+        error: None,
+        scroll: 0,
+        horizontal: 0,
+    }));
+    let gpu_text = render(&mut ui, &store, 100, 16);
+    assert!(gpu_text.contains("75%"), "{gpu_text}");
+    assert!(gpu_text.contains("50%"), "{gpu_text}");
+    assert!(gpu_text.contains("▰▰"), "{gpu_text}");
 }

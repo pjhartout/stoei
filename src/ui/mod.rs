@@ -145,6 +145,7 @@ pub struct RuntimeStatus<'a> {
     pub logs: &'a LogRing,
     pub today: NaiveDate,
     pub now: Instant,
+    pub animation_frame: usize,
 }
 
 struct CachedDetail {
@@ -210,6 +211,55 @@ impl Ui {
     }
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn is_loading(&self, store: &Store, unavailable: bool) -> bool {
+        let modal_loading = match self.modals.last() {
+            Some(Modal::Job(view)) => view.loading,
+            Some(Modal::Node(view)) => view.loading,
+            Some(Modal::Gpu(view)) => view.loading,
+            Some(Modal::Log(view)) => view.loading,
+            Some(Modal::Modify(view)) => view.pending_id.is_some(),
+            Some(Modal::Settings(view)) => view.saving,
+            Some(Modal::Info { .. }) => {
+                !unavailable
+                    && [
+                        Section::FairShare,
+                        Section::PendingPrio,
+                        Section::PriorityConfig,
+                        Section::AllUsersJobs,
+                    ]
+                    .into_iter()
+                    .any(|section| !store.settled(section))
+            }
+            Some(Modal::Load { .. }) => {
+                !unavailable
+                    && (!store.settled(Section::Nodes) || !store.settled(Section::AllUsersJobs))
+            }
+            _ => false,
+        };
+        if modal_loading || store.any_loading() {
+            return true;
+        }
+        if unavailable {
+            return false;
+        }
+        if self.sidebar.width() > 0
+            && (!store.settled(Section::Nodes) || !store.settled(Section::AllUsersJobs))
+        {
+            return true;
+        }
+        match self.active {
+            0 => !store.settled(Section::RunningJobs),
+            1 => !store.settled(Section::Nodes),
+            2 => !store.settled(Section::AllUsersJobs),
+            3 => match self.priority_pane {
+                0 => !store.settled(Section::FairShare) || !store.settled(Section::PendingPrio),
+                3 => !store.settled(Section::PendingPrio),
+                _ => !store.settled(Section::FairShare),
+            },
+            _ => false,
+        }
     }
 
     pub fn observe_data(&mut self, store: &Store) {

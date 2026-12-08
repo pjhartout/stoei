@@ -39,6 +39,12 @@ pub(super) fn clean(value: &str) -> String {
     out
 }
 
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub(super) fn spinner(frame: usize) -> &'static str {
+    SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
+}
+
 /// Draws `fraction` of `width` segments filled. Any nonzero load shows at least one filled
 /// segment and anything short of full leaves one empty, so the bar never rounds away a state.
 pub(super) fn gauge(
@@ -64,6 +70,36 @@ pub(super) fn gauge(
         Span::styled("▰".repeat(count), filled),
         Span::styled("▱".repeat(width - count), empty),
     ]
+}
+
+/// Indeterminate sweeping pulse using the same `▰`/`▱` segments as utilization gauges.
+pub(super) fn loading_gauge(
+    width: usize,
+    frame: usize,
+    filled: Style,
+    empty: Style,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let pulse = (width / 4).clamp(1, 5).min(width);
+    let travel = width.saturating_sub(pulse);
+    if travel == 0 {
+        return vec![Span::styled("▰".repeat(width), filled)];
+    }
+    let period = travel * 2;
+    let step = frame % period;
+    let start = if step <= travel { step } else { period - step };
+    let end = start + pulse;
+    let mut spans = Vec::with_capacity(3);
+    if start > 0 {
+        spans.push(Span::styled("▱".repeat(start), empty));
+    }
+    spans.push(Span::styled("▰".repeat(pulse), filled));
+    if end < width {
+        spans.push(Span::styled("▱".repeat(width - end), empty));
+    }
+    spans
 }
 
 pub(super) fn bytes(value: u64) -> String {
@@ -648,5 +684,31 @@ mod tests {
         }
         assert_eq!(lines[2].spans[1].style.fg, Some(theme.success));
         assert_eq!(lines[4].spans[1].style.fg, Some(theme.success));
+    }
+
+    #[test]
+    fn spinner_frames_are_single_width_and_loading_gauge_sweeps_smoothly() {
+        for frame in 0..SPINNER_FRAMES.len() {
+            assert_eq!(Span::raw(spinner(frame)).width(), 1);
+        }
+        assert_eq!(spinner(SPINNER_FRAMES.len()), spinner(0));
+        assert_eq!(Span::raw("⧖").width(), 1);
+
+        let theme = Theme::by_name("nord");
+        let filled = theme.text().fg(theme.accent);
+        let empty = theme.text().fg(theme.track());
+        assert!(loading_gauge(0, 0, filled, empty).is_empty());
+
+        let render = |width: usize, frame: usize| -> String {
+            loading_gauge(width, frame, filled, empty)
+                .into_iter()
+                .map(|span| span.content.into_owned())
+                .collect()
+        };
+        assert_eq!(render(10, 0), "▰▰▱▱▱▱▱▱▱▱");
+        assert_eq!(render(10, 1), "▱▰▰▱▱▱▱▱▱▱");
+        assert_eq!(render(10, 8), "▱▱▱▱▱▱▱▱▰▰");
+        assert_eq!(render(10, 9), "▱▱▱▱▱▱▱▰▰▱");
+        assert_eq!(render(10, 16), "▰▰▱▱▱▱▱▱▱▱");
     }
 }

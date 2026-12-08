@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 
 use crate::store::{self, Section, State, Store};
 
-use super::format::{clean, efficiency_lines, field_lines};
+use super::format::{clean, efficiency_lines, field_lines, loading_gauge, spinner};
 use super::gpu::gpu_lines;
 use super::modals::{DetailView, LogView, Modal, ModifyView, SettingsView};
 use super::theme::Theme;
@@ -44,7 +44,7 @@ impl Ui {
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        self.render_tabs(frame, tabs, store, status.version, theme);
+        self.render_tabs(frame, tabs, store, status, theme);
         frame.render_widget(
             Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.subtle()),
             rule,
@@ -57,12 +57,19 @@ impl Ui {
             let main = if width > 0 {
                 let [main, sidebar] =
                     Layout::horizontal([Constraint::Min(1), Constraint::Length(width)]).areas(body);
-                super::cluster::render_sidebar(frame, sidebar, store, &mut self.sidebar, theme);
+                super::cluster::render_sidebar(
+                    frame,
+                    sidebar,
+                    store,
+                    &mut self.sidebar,
+                    theme,
+                    status.animation_frame,
+                );
                 main
             } else {
                 body
             };
-            self.render_main(frame, main, store, theme);
+            self.render_main(frame, main, store, theme, status.animation_frame);
         }
         frame.render_widget(Paragraph::new(toasts), toast_area);
         self.render_footer(frame, footer, store, status, theme);
@@ -74,7 +81,7 @@ impl Ui {
                 store,
                 theme,
                 &self.config.keybind_mode,
-                status.version,
+                status,
             );
         }
     }
@@ -133,11 +140,12 @@ impl Ui {
         frame: &mut Frame<'_>,
         area: Rect,
         store: &Store,
-        version: &str,
+        status: &RuntimeStatus<'_>,
         theme: Theme,
     ) {
-        let tag = Span::styled(format!(" {} ", version_label(version)), theme.bar());
+        let tag = Span::styled(format!(" {} ", version_label(status.version)), theme.bar());
         let show_labels = usize::from(area.width).saturating_sub(tag.width()) >= 60;
+        let spin = spinner(status.animation_frame);
         let mut spans = vec![
             Span::styled(" stoei ", theme.selected()),
             tag,
@@ -154,26 +162,36 @@ impl Ui {
                 3 => Some(Section::FairShare),
                 _ => None,
             };
-            let mark = section.map_or("", |section| match store.meta(section).state {
-                State::Loading => " …",
-                State::Error => " !",
-                _ => "",
+            let mark = section.map_or(String::new(), |section| match store.meta(section).state {
+                State::Loading => format!(" {spin}"),
+                State::Error => " !".into(),
+                _ => String::new(),
             });
-            let label = if show_labels || index == self.active {
-                format!(" {} {label}{mark} ", index + 1)
+            let active = index == self.active;
+            if active {
+                let text = format!(" {} {label}{mark} ", index + 1);
+                spans.push(Span::styled(text, theme.selected()));
+            } else if show_labels {
+                spans.push(Span::styled(format!(" {}", index + 1), theme.key()));
+                spans.push(Span::styled(format!(" {label}{mark} "), theme.subtle()));
             } else {
-                format!(" {}{mark} ", index + 1)
-            };
-            spans.push(Span::styled(
-                label,
-                if index == self.active {
-                    theme.selected()
-                } else {
-                    theme.subtle()
-                },
-            ));
+                spans.push(Span::styled(format!(" {}", index + 1), theme.key()));
+                spans.push(Span::styled(format!("{mark} "), theme.subtle()));
+            }
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        let tabs = Line::from(spans);
+        let summary = active_jobs_pill(store, theme);
+        if !summary.spans.is_empty() && tabs.width() + summary.width() < usize::from(area.width) {
+            let [left, right] = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(summary.width() as u16),
+            ])
+            .areas(area);
+            frame.render_widget(Paragraph::new(tabs), left);
+            frame.render_widget(Paragraph::new(summary), right);
+        } else {
+            frame.render_widget(Paragraph::new(tabs), area);
+        }
     }
 
     fn render_footer(
@@ -207,7 +225,10 @@ impl Ui {
             theme.accent_alt
         };
         let sync = Span::styled(
-            format!(" {} ", sync_label(store, status.now)),
+            format!(
+                " {} ",
+                sync_label(store, status.now, status.animation_frame)
+            ),
             theme.chip(color),
         );
         let sync = if controls_width >= 40 || (loading && sync.width() <= controls_width) {
@@ -291,7 +312,14 @@ impl Ui {
         hint_line(&hints, width, theme)
     }
 
-    fn render_main(&mut self, frame: &mut Frame<'_>, area: Rect, store: &Store, theme: Theme) {
+    fn render_main(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        store: &Store,
+        theme: Theme,
+        anim: usize,
+    ) {
         let index = self.table_index();
         let heading_height = u16::from(matches!(self.active, 0 | 2 | 3));
         let gap = u16::from(heading_height > 0 && area.height > 8);
@@ -305,7 +333,7 @@ impl Ui {
         ])
         .areas(area);
         frame.render_widget(
-            Paragraph::new(self.main_heading(store, heading.width, theme)),
+            Paragraph::new(self.main_heading(store, heading.width, theme, anim)),
             heading,
         );
         if filter.height > 0 {
@@ -322,28 +350,31 @@ impl Ui {
             );
         }
         if index == 8 {
-            content = render_my_summary(frame, content, store, theme);
+            content = render_my_summary(frame, content, store, theme, anim);
         }
         if self.active == 3 && matches!(self.priority_pane, 1 | 2) {
             content = render_share_note(frame, content, store, self.priority_pane == 2, theme);
         }
         let source = source_for(index, store, &self.log_snapshot);
         if self.tables[index].indices.is_empty() {
-            let text = empty_message(
+            let lines = empty_lines(
                 self.active,
                 index,
                 store,
                 !self.tables[index].filter.is_empty(),
+                usize::from(content.width),
+                theme,
+                anim,
             );
-            frame.render_widget(Paragraph::new(text).style(theme.subtle()), content);
+            frame.render_widget(Paragraph::new(lines).style(theme.subtle()), content);
         } else {
             self.tables[index].render(frame, content, &source, self.today, theme);
         }
     }
 
-    fn main_heading(&self, store: &Store, width: u16, theme: Theme) -> Line<'static> {
+    fn main_heading(&self, store: &Store, width: u16, theme: Theme, anim: usize) -> Line<'static> {
         match self.active {
-            0 => usage_banner(store, theme),
+            0 => usage_banner(store, theme, anim),
             2 => subtab_line(
                 "User Overview",
                 &["r Running", "p Pending"],
@@ -361,6 +392,48 @@ impl Ui {
             _ => Line::default(),
         }
     }
+}
+
+fn active_jobs_pill(store: &Store, theme: Theme) -> Line<'static> {
+    if !store.has_data(Section::RunningJobs) {
+        return Line::default();
+    }
+    let mut running = 0usize;
+    let mut pending = 0usize;
+    for job in &store.running_jobs {
+        let state = job
+            .state
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        match state.as_str() {
+            "RUNNING" | "R" | "COMPLETING" | "CG" => running += 1,
+            "PENDING" | "PD" | "REQUEUED" | "RQ" | "CONFIGURING" | "CF" => pending += 1,
+            _ => {}
+        }
+    }
+    if running == 0 && pending == 0 {
+        return Line::default();
+    }
+    let mut spans = vec![Span::raw(" ")];
+    if running > 0 {
+        spans.push(Span::styled(
+            format!("● {running}"),
+            theme.role("success").add_modifier(Modifier::BOLD),
+        ));
+    }
+    if running > 0 && pending > 0 {
+        spans.push(Span::styled(" · ", theme.subtle()));
+    }
+    if pending > 0 {
+        spans.push(Span::styled(
+            format!("◌ {pending}"),
+            theme.role("warning").add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
 }
 
 fn version_label(version: &str) -> String {
@@ -403,9 +476,9 @@ fn hint_line(hints: &[(&str, &str)], mut width: usize, theme: Theme) -> Line<'st
     line
 }
 
-fn sync_label(store: &Store, now: std::time::Instant) -> String {
+fn sync_label(store: &Store, now: std::time::Instant, anim: usize) -> String {
     if store.any_loading() {
-        return "Refreshing…".into();
+        return format!("{} Refreshing…", spinner(anim));
     }
     let meta = store.meta(Section::RunningJobs);
     let Some(updated) = meta.last_success else {
@@ -459,7 +532,7 @@ fn subtab_line(
     Line::from(spans)
 }
 
-fn usage_banner(store: &Store, theme: Theme) -> Line<'static> {
+fn usage_banner(store: &Store, theme: Theme, anim: usize) -> Line<'static> {
     let mut spans = vec![Span::styled(
         format!(" {} ", clean(&store.user)),
         theme.selected(),
@@ -491,10 +564,20 @@ fn usage_banner(store: &Store, theme: Theme) -> Line<'static> {
                 ),
             ),
         ]);
-        for (label, value) in parts {
+        for (index, (label, value)) in parts.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" · ", theme.subtle()));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            let value_style = if label == "gpu" {
+                theme.role("success").add_modifier(Modifier::BOLD)
+            } else {
+                theme.text().add_modifier(Modifier::BOLD)
+            };
             spans.extend([
-                Span::styled(format!("  {label} "), theme.subtle()),
-                Span::styled(value, theme.text()),
+                Span::styled(format!("{label} "), theme.subtle()),
+                Span::styled(value, value_style),
             ]);
         }
         if usage.generic_gpu_jobs > 0 {
@@ -503,17 +586,16 @@ fn usage_banner(store: &Store, theme: Theme) -> Line<'static> {
                 theme.subtle(),
             ));
         }
+    } else if store.has_data(Section::RunningJobs) {
+        spans.push(Span::styled(" no running jobs", theme.subtle()));
+    } else if store.meta(Section::RunningJobs).state == State::Error {
+        spans.push(Span::styled(" usage unavailable", theme.subtle()));
     } else {
         spans.push(Span::styled(
-            if store.has_data(Section::RunningJobs) {
-                " no running jobs"
-            } else if store.meta(Section::RunningJobs).state == State::Error {
-                " usage unavailable"
-            } else {
-                " Loading usage…"
-            },
-            theme.subtle(),
+            format!(" {} ", spinner(anim)),
+            theme.text().fg(theme.accent),
         ));
+        spans.push(Span::styled("Loading usage…", theme.subtle()));
     }
     if store.meta(Section::RunningJobs).state == State::Error
         && store.has_data(Section::RunningJobs)
@@ -588,9 +670,15 @@ fn render_share_note(
     body
 }
 
-fn render_my_summary(frame: &mut Frame<'_>, area: Rect, store: &Store, theme: Theme) -> Rect {
+fn render_my_summary(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    store: &Store,
+    theme: Theme,
+    anim: usize,
+) -> Rect {
     let lines = wrap_summary(
-        my_summary_lines(store, theme),
+        my_summary_lines(store, theme, anim),
         usize::from(area.width),
         usize::from(area.height.saturating_sub(4)),
     );
@@ -700,7 +788,7 @@ fn fitting_prefix(text: &str, width: usize) -> usize {
     end
 }
 
-fn my_summary_lines(store: &Store, theme: Theme) -> Vec<Line<'static>> {
+fn my_summary_lines(store: &Store, theme: Theme, anim: usize) -> Vec<Line<'static>> {
     let rank = store::find_ranked_user(store.ranked_users(), &store.user);
     let association = rank.map(|rank| &rank.entry).or_else(|| {
         store
@@ -715,7 +803,7 @@ fn my_summary_lines(store: &Store, theme: Theme) -> Vec<Line<'static>> {
         Span::styled(" Your Priority ", theme.title()),
         Span::styled(format!("— {who}"), theme.text()),
     ])];
-    my_share_lines(store, association, rank, theme, &mut lines);
+    my_share_lines(store, association, rank, theme, anim, &mut lines);
     lines.push(Line::default());
     my_config_lines(store, theme, &mut lines);
     let heading = if store.has_data(Section::PendingPrio) {
@@ -725,8 +813,10 @@ fn my_summary_lines(store: &Store, theme: Theme) -> Vec<Line<'static>> {
             .filter(|row| row.entry.user == store.user)
             .count();
         format!(" Your pending jobs ({count})")
+    } else if store.meta(Section::PendingPrio).state == State::Error {
+        " Your pending jobs · unavailable".into()
     } else {
-        " Your pending jobs · Loading…".into()
+        format!(" Your pending jobs · {} Loading…", spinner(anim))
     };
     lines.push(Line::from(Span::styled(heading, theme.title())));
     lines
@@ -737,15 +827,24 @@ fn my_share_lines(
     association: Option<&store::FairShareEntry>,
     rank: Option<&store::RankedShare>,
     theme: Theme,
+    anim: usize,
     lines: &mut Vec<Line<'static>>,
 ) {
     if !store.has_data(Section::FairShare) {
-        let text = if store.meta(Section::FairShare).state == State::Error {
-            " Fair-share unavailable"
+        if store.meta(Section::FairShare).state == State::Error {
+            lines.push(Line::from(Span::styled(
+                " Fair-share unavailable",
+                theme.subtle(),
+            )));
         } else {
-            " Loading fair-share…"
-        };
-        lines.push(Line::from(Span::styled(text, theme.subtle())));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", spinner(anim)),
+                    theme.text().fg(theme.accent),
+                ),
+                Span::styled("Loading fair-share…", theme.subtle()),
+            ]));
+        }
         return;
     }
     let Some(entry) = association else {
@@ -835,9 +934,17 @@ fn summary_line(label: &str, value: String, theme: Theme) -> Line<'static> {
     ])
 }
 
-fn empty_message(active: usize, index: usize, store: &Store, filtering: bool) -> String {
+fn empty_lines(
+    active: usize,
+    index: usize,
+    store: &Store,
+    filtering: bool,
+    width: usize,
+    theme: Theme,
+    anim: usize,
+) -> Vec<Line<'static>> {
     if filtering {
-        return " No rows match this filter.".into();
+        return vec![Line::from(" No rows match this filter.")];
     }
     let section = match active {
         0 => Some(Section::RunningJobs),
@@ -853,15 +960,28 @@ fn empty_message(active: usize, index: usize, store: &Store, filtering: bool) ->
     if let Some(section) = section {
         let meta = store.meta(section);
         match meta.state {
-            State::Idle | State::Loading => " Loading…".into(),
-            State::Error => format!(
+            State::Idle | State::Loading => {
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", spinner(anim)),
+                        theme.text().fg(theme.accent),
+                    ),
+                    Span::styled("Loading…", theme.subtle()),
+                ])];
+                let bar = loading_bar_line(width, anim, theme);
+                if !bar.spans.is_empty() {
+                    lines.push(bar);
+                }
+                lines
+            }
+            State::Error => vec![Line::from(format!(
                 " {}",
                 clean(meta.err.as_deref().unwrap_or("Data could not be loaded"))
-            ),
-            State::Loaded => " No rows to display.".into(),
+            ))],
+            State::Loaded => vec![Line::from(" No rows to display.")],
         }
     } else {
-        " No log entries yet.".into()
+        vec![Line::from(" No log entries yet.")]
     }
 }
 
@@ -871,7 +991,7 @@ fn render_modal(
     store: &Store,
     theme: Theme,
     key_mode: &str,
-    version: &str,
+    status: &RuntimeStatus<'_>,
 ) {
     let area = modal_area(frame.area(), modal);
     frame.render_widget(Clear, area);
@@ -898,7 +1018,7 @@ fn render_modal(
         .style(theme.text());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    render_modal_content(frame, inner, modal, store, theme, key_mode, version);
+    render_modal_content(frame, inner, modal, store, theme, key_mode, status);
 }
 
 /// Fades everything behind a modal except toasts, which may report the modal's own actions.
@@ -914,7 +1034,7 @@ fn dim_outside(buffer: &mut Buffer, keep: Rect, theme: Theme) {
 }
 
 /// Styles the backtick-quoted keys in `text` and the rest with `style`.
-fn keyed_line(text: &str, style: ratatui::style::Style, theme: Theme) -> Line<'static> {
+pub(super) fn keyed_line(text: &str, style: ratatui::style::Style, theme: Theme) -> Line<'static> {
     Line::from(
         text.split('`')
             .enumerate()
@@ -984,13 +1104,14 @@ fn render_modal_content(
     store: &Store,
     theme: Theme,
     key_mode: &str,
-    version: &str,
+    status: &RuntimeStatus<'_>,
 ) {
+    let anim = status.animation_frame;
     match modal {
         Modal::Job(view) => render_scrolled(
             frame,
             area,
-            detail_lines(view, theme),
+            detail_lines(view, usize::from(area.width), theme, anim),
             &mut view.scroll,
             &mut view.horizontal,
             theme,
@@ -998,12 +1119,12 @@ fn render_modal_content(
         Modal::Gpu(view) => render_scrolled(
             frame,
             area,
-            gpu_lines(view, theme),
+            gpu_lines(view, usize::from(area.width), theme, anim),
             &mut view.scroll,
             &mut view.horizontal,
             theme,
         ),
-        Modal::Node(view) => render_node(frame, area, view, store, theme),
+        Modal::Node(view) => render_node(frame, area, view, store, theme, anim),
         Modal::Info {
             name,
             account,
@@ -1012,22 +1133,22 @@ fn render_modal_content(
         } => render_scrolled(
             frame,
             area,
-            priority_lines(store, name, *account, theme),
+            priority_lines(store, name, *account, usize::from(area.width), theme, anim),
             scroll,
             horizontal,
             theme,
         ),
-        Modal::Log(view) => render_log(frame, area, view, theme),
-        Modal::Modify(view) => render_modify(frame, area, view, theme),
+        Modal::Log(view) => render_log(frame, area, view, theme, anim),
+        Modal::Modify(view) => render_modify(frame, area, view, theme, anim),
         Modal::Cancel { id, yes } => render_cancel(frame, area, id, *yes, theme),
         Modal::Input { text, error } => {
             render_job_input(frame, area, text, error.as_deref(), theme)
         }
-        Modal::Settings(view) => render_settings(frame, area, view, theme),
+        Modal::Settings(view) => render_settings(frame, area, view, theme, anim),
         Modal::Help { scroll, horizontal } => render_scrolled(
             frame,
             area,
-            help_lines(key_mode, version, theme),
+            help_lines(key_mode, status.version, theme),
             scroll,
             horizontal,
             theme,
@@ -1035,7 +1156,7 @@ fn render_modal_content(
         Modal::Load { scroll, horizontal } => render_scrolled(
             frame,
             area,
-            super::cluster::lines(store, theme, usize::from(area.width)),
+            super::cluster::lines(store, theme, usize::from(area.width), anim),
             scroll,
             horizontal,
             theme,
@@ -1049,8 +1170,15 @@ fn render_node(
     view: &mut super::modals::NodeView,
     store: &Store,
     theme: Theme,
+    anim: usize,
 ) {
-    let mut lines = loading_lines(view.loading, view.error.as_deref(), theme);
+    let mut lines = loading_lines(view.loading, view.error.as_deref(), theme, anim);
+    if view.loading && view.detail.is_none() {
+        let bar = loading_bar_line(usize::from(area.width), anim, theme);
+        if !bar.spans.is_empty() {
+            lines.push(bar);
+        }
+    }
     if let Some(detail) = &view.detail {
         lines.extend(field_lines(&detail.fields, true, theme));
     }
@@ -1087,7 +1215,14 @@ fn render_node(
 
 fn render_cancel(frame: &mut Frame<'_>, area: Rect, id: &str, yes: bool, theme: Theme) {
     let buttons = Line::from(vec![
-        Span::styled("  Yes  ", if yes { theme.selected() } else { theme.text() }),
+        Span::styled(
+            "  Yes  ",
+            if yes {
+                theme.chip(theme.error)
+            } else {
+                theme.text()
+            },
+        ),
         Span::raw("   "),
         Span::styled("  No  ", if yes { theme.text() } else { theme.selected() }),
     ]);
@@ -1115,7 +1250,7 @@ fn render_job_input(
     let mut lines = vec![
         Line::from(" Job ID (for example 12345 or 12345_4)"),
         Line::default(),
-        Line::from(Span::styled(format!(" > {}▏", clean(text)), theme.title())),
+        Line::from(Span::styled(format!(" › {}▏", clean(text)), theme.title())),
     ];
     if let Some(error) = error {
         lines.push(Line::from(Span::styled(clean(error), theme.role("error"))));
@@ -1123,8 +1258,14 @@ fn render_job_input(
     frame.render_widget(Paragraph::new(lines).style(theme.text()), area);
 }
 
-fn detail_lines(view: &DetailView, theme: Theme) -> Vec<Line<'static>> {
-    let mut lines = loading_lines(view.loading, view.error.as_deref(), theme);
+fn detail_lines(view: &DetailView, width: usize, theme: Theme, anim: usize) -> Vec<Line<'static>> {
+    let mut lines = loading_lines(view.loading, view.error.as_deref(), theme, anim);
+    if view.loading && view.snapshot.is_none() {
+        let bar = loading_bar_line(width, anim, theme);
+        if !bar.spans.is_empty() {
+            lines.push(bar);
+        }
+    }
     if let Some(snapshot) = &view.snapshot {
         if snapshot.detail.source == "sacct" {
             lines.push(Line::from(Span::styled(
@@ -1157,10 +1298,14 @@ pub(super) fn loading_lines(
     loading: bool,
     error: Option<&str>,
     theme: Theme,
+    anim: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if loading {
-        lines.push(Line::from(Span::styled(" Loading…", theme.role("warning"))));
+        lines.push(Line::from(Span::styled(
+            format!(" {} Loading…", spinner(anim)),
+            theme.role("warning"),
+        )));
     }
     if let Some(error) = error {
         lines.push(Line::from(Span::styled(clean(error), theme.role("error"))));
@@ -1168,8 +1313,24 @@ pub(super) fn loading_lines(
     lines
 }
 
-fn render_log(frame: &mut Frame<'_>, area: Rect, view: &mut LogView, theme: Theme) {
-    let feedback_height = u16::from(view.loading || view.error.is_some());
+pub(super) fn loading_bar_line(width: usize, anim: usize, theme: Theme) -> Line<'static> {
+    let bar_width = width.saturating_sub(2).min(24);
+    if bar_width < 4 {
+        return Line::default();
+    }
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(loading_gauge(
+        bar_width,
+        anim,
+        theme.text().fg(theme.accent),
+        theme.text().fg(theme.track()),
+    ));
+    Line::from(spans)
+}
+
+fn render_log(frame: &mut Frame<'_>, area: Rect, view: &mut LogView, theme: Theme, anim: usize) {
+    let show_feedback = view.tail.is_some() && (view.loading || view.error.is_some());
+    let feedback_height = u16::from(show_feedback);
     let [body, feedback, status] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(feedback_height),
@@ -1178,7 +1339,18 @@ fn render_log(frame: &mut Frame<'_>, area: Rect, view: &mut LogView, theme: Them
     .areas(area);
     view.height = usize::from(body.height).max(1);
     view.offset = view.offset.min(view.max_offset());
-    let mut lines = loading_lines(view.loading, view.error.as_deref(), theme);
+    let mut lines = if view.tail.is_none() {
+        let mut lines = loading_lines(view.loading, view.error.as_deref(), theme, anim);
+        if view.loading {
+            let bar = loading_bar_line(usize::from(body.width), anim, theme);
+            if !bar.spans.is_empty() {
+                lines.push(bar);
+            }
+        }
+        lines
+    } else {
+        Vec::new()
+    };
     if let Some(tail) = &view.tail {
         lines = tail
             .lines
@@ -1210,16 +1382,46 @@ fn render_log(frame: &mut Frame<'_>, area: Rect, view: &mut LogView, theme: Them
             lines.push(Line::from(" (empty file)"));
         }
     }
+    let has_scrollbar = view
+        .tail
+        .as_ref()
+        .is_some_and(|tail| tail.lines.len() > view.height)
+        && body.width >= 4;
+    let body_content = if has_scrollbar {
+        Rect {
+            width: body.width - 1,
+            ..body
+        }
+    } else {
+        body
+    };
     frame.render_widget(
         Paragraph::new(lines)
             .scroll((0, view.horizontal))
             .style(theme.text()),
-        body,
+        body_content,
     );
-    frame.render_widget(
-        Paragraph::new(loading_lines(view.loading, view.error.as_deref(), theme)),
-        feedback,
-    );
+    if has_scrollbar && let Some(tail) = &view.tail {
+        render_scrollbar(
+            frame,
+            body,
+            tail.lines.len(),
+            view.height,
+            view.offset,
+            theme,
+        );
+    }
+    if show_feedback {
+        frame.render_widget(
+            Paragraph::new(loading_lines(
+                view.loading,
+                view.error.as_deref(),
+                theme,
+                anim,
+            )),
+            feedback,
+        );
+    }
     frame.render_widget(
         Paragraph::new(log_status(view)).style(theme.subtle()),
         status,
@@ -1248,11 +1450,11 @@ fn log_status(view: &LogView) -> String {
     }
 }
 
-fn render_modify(frame: &mut Frame<'_>, area: Rect, view: &ModifyView, theme: Theme) {
+fn render_modify(frame: &mut Frame<'_>, area: Rect, view: &ModifyView, theme: Theme, anim: usize) {
     let mut lines = Vec::new();
     if view.pending_id.is_some() {
         lines.push(Line::from(Span::styled(
-            " Applying…",
+            format!(" {} Applying…", spinner(anim)),
             theme.role("warning"),
         )));
     }
@@ -1267,7 +1469,7 @@ fn render_modify(frame: &mut Frame<'_>, area: Rect, view: &ModifyView, theme: Th
         }
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            format!(" > {}▏", clean(&view.input)),
+            format!(" › {}▏", clean(&view.input)),
             theme.title(),
         )));
     } else {
@@ -1295,7 +1497,13 @@ fn render_modify(frame: &mut Frame<'_>, area: Rect, view: &ModifyView, theme: Th
     );
 }
 
-fn render_settings(frame: &mut Frame<'_>, area: Rect, view: &SettingsView, theme: Theme) {
+fn render_settings(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &SettingsView,
+    theme: Theme,
+    anim: usize,
+) {
     let [fields, note] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(u16::from(area.height > 1)),
@@ -1336,7 +1544,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, view: &SettingsView, theme
     let (text, style) = if let Some(error) = &view.error {
         (clean(error), theme.role("error"))
     } else if view.saving {
-        ("Saving…".into(), theme.subtle())
+        (format!("{} Saving…", spinner(anim)), theme.role("warning"))
     } else {
         (
             match view.field {
@@ -1383,7 +1591,14 @@ fn settings_field(
     ])
 }
 
-fn priority_lines(store: &Store, name: &str, account: bool, theme: Theme) -> Vec<Line<'static>> {
+fn priority_lines(
+    store: &Store,
+    name: &str,
+    account: bool,
+    width: usize,
+    theme: Theme,
+    anim: usize,
+) -> Vec<Line<'static>> {
     let dependencies = [
         Section::FairShare,
         Section::PendingPrio,
@@ -1396,7 +1611,18 @@ fn priority_lines(store: &Store, name: &str, account: bool, theme: Theme) -> Vec
         .map(|section| section.name())
         .collect();
     if !waiting.is_empty() {
-        return vec![Line::from(format!(" Loading {}…", waiting.join(", ")))];
+        let mut lines = vec![Line::from(vec![
+            Span::styled(
+                format!(" {} ", spinner(anim)),
+                theme.text().fg(theme.accent),
+            ),
+            Span::styled(format!("Loading {}…", waiting.join(", ")), theme.subtle()),
+        ])];
+        let bar = loading_bar_line(width, anim, theme);
+        if !bar.spans.is_empty() {
+            lines.push(bar);
+        }
+        return lines;
     }
     let mut lines = Vec::new();
     for section in dependencies {
@@ -1745,23 +1971,67 @@ fn render_scrolled(
     horizontal: &mut u16,
     theme: Theme,
 ) {
+    let total = lines.len();
+    let visible = usize::from(area.height);
+    let has_scrollbar = total > visible && area.width >= 4;
+    let content_area = if has_scrollbar {
+        Rect {
+            width: area.width - 1,
+            ..area
+        }
+    } else {
+        area
+    };
     let width = lines
         .iter()
         .map(Line::width)
         .max()
         .unwrap_or(0)
         .min(usize::from(u16::MAX)) as u16;
-    *horizontal = (*horizontal).min(width.saturating_sub(area.width));
-    *scroll = (*scroll).min(
-        lines
-            .len()
-            .saturating_sub(usize::from(area.height))
-            .min(usize::from(u16::MAX)) as u16,
-    );
+    *horizontal = (*horizontal).min(width.saturating_sub(content_area.width));
+    *scroll = (*scroll).min(total.saturating_sub(visible).min(usize::from(u16::MAX)) as u16);
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme.text())
             .scroll((*scroll, *horizontal)),
-        area,
+        content_area,
     );
+    if has_scrollbar {
+        render_scrollbar(frame, area, total, visible, usize::from(*scroll), theme);
+    }
+}
+
+/// Draws a 1-column scrollbar on the right edge of `area` when content overflows vertically.
+pub(super) fn render_scrollbar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    total: usize,
+    visible: usize,
+    offset: usize,
+    theme: Theme,
+) {
+    let height = usize::from(area.height);
+    if area.width == 0 || height < 2 || total <= visible || visible == 0 {
+        return;
+    }
+    let thumb = (height * visible / total).clamp(1, height);
+    let max_offset = total.saturating_sub(visible).max(1);
+    let track_travel = height.saturating_sub(thumb);
+    let start = (offset.min(max_offset) * track_travel + max_offset / 2) / max_offset;
+    let end = start + thumb;
+    let x = area.right() - 1;
+    let buffer = frame.buffer_mut();
+    for row in 0..height {
+        let y = area.top() + row as u16;
+        let cell = &mut buffer[(x, y)];
+        if (start..end).contains(&row) {
+            cell.set_symbol("┃")
+                .set_fg(theme.accent)
+                .set_bg(theme.background);
+        } else {
+            cell.set_symbol("│")
+                .set_fg(theme.track())
+                .set_bg(theme.background);
+        }
+    }
 }

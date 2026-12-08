@@ -8,7 +8,8 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use crate::store::{self, Section, State, Store};
 
 use super::Ui;
-use super::format::{clean, gauge};
+use super::format::{clean, gauge, loading_gauge, spinner};
+use super::render::{keyed_line, render_scrollbar};
 use super::theme::Theme;
 
 const GAUGE_MAX_WIDTH: usize = 40;
@@ -80,79 +81,165 @@ pub(super) fn render_sidebar(
     store: &Store,
     state: &mut Sidebar,
     theme: Theme,
+    anim: usize,
 ) {
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.text().fg(theme.accent))
+        .title(Span::styled(" Cluster Load ", theme.title()))
         .padding(Padding::horizontal(1))
         .style(theme.text());
+    let hint = keyed_line(" `Alt+↑/↓` scroll ", theme.subtle(), theme);
+    if hint.width() + 2 <= usize::from(area.width) {
+        block = block.title_bottom(hint);
+    }
     let inner = block.inner(area);
+    let visible = usize::from(inner.height);
+    let mut content = lines(store, theme, usize::from(inner.width), anim);
+    let overflowing = content.len() > visible && inner.width >= 5;
+    let content_area = if overflowing {
+        content = lines(
+            store,
+            theme,
+            usize::from(inner.width.saturating_sub(2)),
+            anim,
+        );
+        Rect {
+            width: inner.width - 1,
+            ..inner
+        }
+    } else {
+        inner
+    };
+    let total = content.len();
+    state.scroll = state
+        .scroll
+        .min(total.saturating_sub(visible).min(usize::from(u16::MAX)) as u16);
+    if overflowing && visible > 0 {
+        let first = usize::from(state.scroll) + 1;
+        let last = (usize::from(state.scroll) + visible).min(total);
+        let counter = format!(" {first}–{last}/{total} ");
+        if " Cluster Load ".len() + counter.len() + 2 <= usize::from(area.width) {
+            block =
+                block.title_top(Line::from(Span::styled(counter, theme.subtle())).right_aligned());
+        }
+    }
     frame.render_widget(block, area);
-    let [title, rule, body, footer] = ratatui::layout::Layout::vertical([
-        ratatui::layout::Constraint::Length(1),
-        ratatui::layout::Constraint::Length(1),
-        ratatui::layout::Constraint::Min(1),
-        ratatui::layout::Constraint::Length(1),
-    ])
-    .areas(inner);
-    let lines = lines(store, theme, usize::from(body.width));
-    frame.render_widget(Paragraph::new("Cluster Load").style(theme.title()), title);
     frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(rule.width))).style(theme.subtle()),
-        rule,
-    );
-    state.scroll = state.scroll.min(
-        lines
-            .len()
-            .saturating_sub(usize::from(body.height))
-            .min(usize::from(u16::MAX)) as u16,
-    );
-    frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(content)
             .style(theme.text())
             .scroll((state.scroll, 0)),
-        body,
+        content_area,
     );
-    frame.render_widget(
-        Paragraph::new("Alt+↑/↓ scroll").style(theme.subtle()),
-        footer,
-    );
+    if overflowing {
+        render_scrollbar(
+            frame,
+            inner,
+            total,
+            visible,
+            usize::from(state.scroll),
+            theme,
+        );
+    }
 }
 
-pub(super) fn lines(store: &Store, theme: Theme, width: usize) -> Vec<Line<'static>> {
+pub(super) fn lines(store: &Store, theme: Theme, width: usize, anim: usize) -> Vec<Line<'static>> {
+    let bar_width = width.min(GAUGE_MAX_WIDTH);
     let mut lines = Vec::new();
     if store.has_data(Section::Nodes) {
-        node_lines(store, theme, width.min(GAUGE_MAX_WIDTH), &mut lines);
+        node_lines(store, theme, bar_width, anim, &mut lines);
     } else {
-        lines.push(section_status(store, Section::Nodes, "cluster", theme));
-        lines.push(Line::default());
+        lines.push(section_status(
+            store,
+            Section::Nodes,
+            "cluster",
+            theme,
+            anim,
+        ));
+        lines.push(loading_spacer(
+            store,
+            Section::Nodes,
+            bar_width,
+            theme,
+            anim,
+        ));
     }
     if store.has_data(Section::AllUsersJobs) {
-        pending_lines(store, theme, &mut lines);
+        pending_lines(store, theme, anim, &mut lines);
     } else {
         lines.push(heading("Pending:", theme));
-        lines.push(section_status(store, Section::AllUsersJobs, "queue", theme));
+        lines.push(section_status(
+            store,
+            Section::AllUsersJobs,
+            "queue",
+            theme,
+            anim,
+        ));
+        if store.meta(Section::AllUsersJobs).state != State::Error && bar_width > 0 {
+            lines.push(loading_spacer(
+                store,
+                Section::AllUsersJobs,
+                bar_width,
+                theme,
+                anim,
+            ));
+        }
     }
     lines
 }
 
-fn section_status(store: &Store, section: Section, name: &str, theme: Theme) -> Line<'static> {
+fn section_status(
+    store: &Store,
+    section: Section,
+    name: &str,
+    theme: Theme,
+    anim: usize,
+) -> Line<'static> {
     let meta = store.meta(section);
-    let (text, style) = if meta.state == State::Error {
-        (format!("{name} unavailable · r retry"), theme.role("error"))
+    if meta.state == State::Error {
+        Line::from(Span::styled(
+            format!("{name} unavailable · r retry"),
+            theme.role("error"),
+        ))
     } else {
-        (format!("Loading {name}…"), theme.subtle())
-    };
-    Line::from(Span::styled(text, style))
+        Line::from(vec![
+            Span::styled(format!("{} ", spinner(anim)), theme.text().fg(theme.accent)),
+            Span::styled(format!("Loading {name}…"), theme.subtle()),
+        ])
+    }
 }
 
-fn node_lines(store: &Store, theme: Theme, width: usize, lines: &mut Vec<Line<'static>>) {
+fn loading_spacer(
+    store: &Store,
+    section: Section,
+    width: usize,
+    theme: Theme,
+    anim: usize,
+) -> Line<'static> {
+    if store.meta(section).state == State::Error || width == 0 {
+        return Line::default();
+    }
+    Line::from(loading_gauge(
+        width,
+        anim,
+        theme.text().fg(theme.accent),
+        theme.text().fg(theme.track()),
+    ))
+}
+
+fn node_lines(
+    store: &Store,
+    theme: Theme,
+    width: usize,
+    anim: usize,
+    lines: &mut Vec<Line<'static>>,
+) {
     let stats = store.cluster_stats();
     match store.meta(Section::Nodes).state {
-        State::Loading => lines.push(Line::from(Span::styled(
-            "Refreshing cluster…",
-            theme.subtle(),
-        ))),
+        State::Loading => lines.push(Line::from(vec![
+            Span::styled(format!("{} ", spinner(anim)), theme.role("warning")),
+            Span::styled("Refreshing cluster…", theme.subtle()),
+        ])),
         State::Error => lines.push(Line::from(Span::styled(
             "Last known cluster · refresh failed",
             theme.role("warning"),
@@ -320,7 +407,7 @@ fn gpu_lines(store: &Store, theme: Theme, width: usize, lines: &mut Vec<Line<'st
     }
 }
 
-fn pending_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {
+fn pending_lines(store: &Store, theme: Theme, anim: usize, lines: &mut Vec<Line<'static>>) {
     let queue = &store.pending_by_partition;
     let state = store.meta(Section::AllUsersJobs).state;
     if queue.is_empty() && !matches!(state, State::Loading | State::Error) {
@@ -328,10 +415,10 @@ fn pending_lines(store: &Store, theme: Theme, lines: &mut Vec<Line<'static>>) {
     }
     lines.push(heading("Pending:", theme));
     if state == State::Loading {
-        lines.push(Line::from(Span::styled(
-            "Refreshing queue…",
-            theme.subtle(),
-        )));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} ", spinner(anim)), theme.role("warning")),
+            Span::styled("Refreshing queue…", theme.subtle()),
+        ]));
     } else if state == State::Error {
         lines.push(Line::from(Span::styled(
             "Last known queue · refresh failed",

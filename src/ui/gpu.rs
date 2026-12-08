@@ -1,11 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use crate::store::{GpuDevice, GpuSnapshot};
 
-use super::format::{bytes, clean};
+use super::format::{bytes, clean, gauge};
 use super::modals::{Modal, Response, scroll_key};
-use super::render::loading_lines;
+use super::render::{loading_bar_line, loading_lines};
 use super::theme::Theme;
 use super::{Effect, ReadToken, Ui, ViewRead};
 
@@ -80,8 +81,19 @@ impl Ui {
     }
 }
 
-pub(super) fn gpu_lines(view: &GpuView, theme: Theme) -> Vec<Line<'static>> {
-    let mut lines = loading_lines(view.loading, view.error.as_deref(), theme);
+pub(super) fn gpu_lines(
+    view: &GpuView,
+    width: usize,
+    theme: Theme,
+    anim: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = loading_lines(view.loading, view.error.as_deref(), theme, anim);
+    if view.loading && view.snapshot.is_none() {
+        let bar = loading_bar_line(width, anim, theme);
+        if !bar.spans.is_empty() {
+            lines.push(bar);
+        }
+    }
     if let Some(snapshot) = &view.snapshot {
         if view.loading || view.error.is_some() {
             lines.push(Line::from(Span::styled(
@@ -110,10 +122,56 @@ pub(super) fn gpu_lines(view: &GpuView, theme: Theme) -> Vec<Line<'static>> {
 }
 
 fn device_lines(device: &GpuDevice, theme: Theme) -> [Line<'static>; 4] {
-    let utilization = device
-        .utilization_percent
-        .map_or_else(|| "n/a".into(), |value| format!("{value:.0}%"));
+    let empty = theme.text().fg(theme.track());
+    let mut util_spans = vec![Span::styled("  GPU utilization......... ", theme.subtle())];
+    match device.utilization_percent {
+        Some(percent) => {
+            let role = if percent >= 70.0 {
+                "success"
+            } else if percent >= 30.0 {
+                "warning"
+            } else {
+                "error"
+            };
+            let style = theme.role(role).add_modifier(Modifier::BOLD);
+            util_spans.push(Span::styled(format!("{percent:.0}%"), style));
+            util_spans.push(Span::raw("  "));
+            util_spans.extend(gauge(percent / 100.0, 8, theme.role(role), empty));
+        }
+        None => util_spans.push(Span::styled("n/a", theme.subtle())),
+    }
+
     let memory = |value: Option<u64>| value.map_or_else(|| "n/a".into(), bytes);
+    let mut vram_spans = vec![Span::styled("  VRAM used / total........ ", theme.subtle())];
+    match (device.memory_used_bytes, device.memory_total_bytes) {
+        (Some(used), Some(total)) if total > 0 => {
+            let fraction = (used as f64 / total as f64).clamp(0.0, 1.0);
+            let percent = fraction * 100.0;
+            let role = if percent >= 90.0 {
+                "error"
+            } else if percent >= 70.0 {
+                "warning"
+            } else {
+                "success"
+            };
+            vram_spans.push(Span::styled(
+                format!("{} / {}", bytes(used), bytes(total)),
+                theme.text().add_modifier(Modifier::BOLD),
+            ));
+            vram_spans.push(Span::raw("  "));
+            vram_spans.extend(gauge(fraction, 8, theme.role(role), empty));
+            vram_spans.push(Span::styled(format!(" ({percent:.0}%)"), theme.subtle()));
+        }
+        _ => vram_spans.push(Span::styled(
+            format!(
+                "{} / {}",
+                memory(device.memory_used_bytes),
+                memory(device.memory_total_bytes),
+            ),
+            theme.text(),
+        )),
+    }
+
     [
         Line::default(),
         Line::from(Span::styled(
@@ -125,11 +183,7 @@ fn device_lines(device: &GpuDevice, theme: Theme) -> [Line<'static>; 4] {
             ),
             theme.title(),
         )),
-        Line::from(format!("  GPU utilization......... {utilization}")),
-        Line::from(format!(
-            "  VRAM used / total........ {} / {}",
-            memory(device.memory_used_bytes),
-            memory(device.memory_total_bytes),
-        )),
+        Line::from(util_spans),
+        Line::from(vram_spans),
     ]
 }

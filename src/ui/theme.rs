@@ -129,6 +129,9 @@ impl Theme {
     pub fn stripe(self) -> Color {
         mix(self.background, self.text, 6)
     }
+    pub fn header(self) -> Style {
+        self.title().bg(mix(self.background, self.border, 55))
+    }
     /// Pushes a colour halfway to the background so a modal stands out from the screen behind it.
     pub fn dimmed(self, color: Color) -> Color {
         mix(color, self.background, 50)

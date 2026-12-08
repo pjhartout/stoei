@@ -26,8 +26,8 @@ Tests use fake `slurm::Runner`, injected clocks, store datasets, and Ratatui's
 `TestBackend`.
 
 Lowest idle CPU/RAM is the design priority. The UI blocks between input, data,
-resize, and actual deadlines; do not add frame or animation timers. Keep queues,
-logs, caches, command output, and log tails bounded. All disk, network, and
+resize, and actual deadlines; never add idle frame timers (loading animation
+ticks run only while a load is active). Keep queues, logs, caches, command output, and log tails bounded. All disk, network, and
 scheduler IO happens on workers. Interactive and background requests use separate
 queues; generation tags reject stale refreshes and tokens reject stale modals.
 Every thread needs a defined purpose and a lifetime tied to the app session or

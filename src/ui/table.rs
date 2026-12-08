@@ -11,11 +11,12 @@ use ratatui::widgets::{Cell, Row, Table};
 
 use crate::log::LogEntry;
 use crate::store::{
-    self, FairShareEntry, MergedJob, NodeDisplay, RankedPriority, RankedShare, Section,
+    self, FairShareEntry, MergedJob, NodeDisplay, RankedPriority, RankedShare, Section, UsageBand,
     UserPendingStats, UserStats,
 };
 
 use super::format::{clean, gauge};
+use super::render::render_scrollbar;
 use super::theme::Theme;
 
 const JOB_HEADERS: &[&str] = &[
@@ -112,6 +113,7 @@ const PERCENT_WIDTH: usize = "100.0%".len();
 enum Decoration {
     Glyph(&'static str),
     Gauge(f64),
+    Timeline,
 }
 
 impl Decoration {
@@ -119,6 +121,7 @@ impl Decoration {
         match self {
             Self::Glyph(_) => value + 2,
             Self::Gauge(_) => GAUGE_WIDTH + 1 + value.max(PERCENT_WIDTH),
+            Self::Timeline => value,
         }
     }
 }
@@ -245,6 +248,11 @@ impl Source<'_> {
             Self::Shares(rows, true) | Self::Accounts(rows, _) if column == 5 => {
                 rows[index].band.role()
             }
+            Self::Priority(rows) | Self::MyPriority(rows, _)
+                if column == 2 && rows[index].pos.partition == 1 =>
+            {
+                "success"
+            }
             Self::Logs(_) if column == 0 => "muted",
             Self::Logs(rows) if column == 1 => log_role(&rows[index].level),
             _ => "",
@@ -257,6 +265,10 @@ impl Source<'_> {
             Self::Jobs(rows) if column == 2 => {
                 Some(Decoration::Glyph(state_glyph(&rows[index].state)))
             }
+            Self::Jobs(_) if column == 6 => Some(Decoration::Timeline),
+            Self::Nodes(rows) if column == 1 => {
+                Some(Decoration::Glyph(node_state_glyph(&rows[index].state)))
+            }
             Self::Nodes(rows) if column == 3 => {
                 Some(Decoration::Gauge(rows[index].cpu_usage_pct()))
             }
@@ -264,6 +276,12 @@ impl Source<'_> {
                 Some(Decoration::Gauge(rows[index].memory_usage_pct()))
             }
             Self::Nodes(rows) if column == 7 => rows[index].gpu_usage_pct().map(Decoration::Gauge),
+            Self::Shares(rows, false) if column == 7 => {
+                band_glyph(rows[index].band).map(Decoration::Glyph)
+            }
+            Self::Shares(rows, true) | Self::Accounts(rows, _) if column == 5 => {
+                band_glyph(rows[index].band).map(Decoration::Glyph)
+            }
             _ => None,
         }
     }
@@ -415,10 +433,20 @@ impl TableView {
         theme: Theme,
     ) {
         let logs = matches!(source, Source::Logs(_));
+        let outer = area;
         let padding = u16::from(!logs && area.width > 0);
-        let area = Rect::new(area.x + padding, area.y, area.width - padding, area.height);
-        self.height = usize::from(area.height.saturating_sub(u16::from(!logs)));
+        let inner = Rect::new(area.x + padding, area.y, area.width - padding, area.height);
+        self.height = usize::from(inner.height.saturating_sub(u16::from(!logs)));
         self.keep_visible();
+        let has_scrollbar = self.indices.len() > self.height && inner.width >= 4;
+        let area = if has_scrollbar {
+            Rect {
+                width: inner.width - 1,
+                ..inner
+            }
+        } else {
+            inner
+        };
         let virtual_width = preferred_width(&self.column_widths).max(area.width);
         self.horizontal = self
             .horizontal
@@ -462,6 +490,8 @@ impl TableView {
                         source.decoration(*index, column),
                         style,
                         empty,
+                        theme,
+                        selected,
                     );
                     Cell::from(if !logs && right_aligned(headers[column]) {
                         line.right_aligned()
@@ -478,6 +508,32 @@ impl TableView {
             table = table.header(table_header(source, self.sort, theme));
         }
         render_table(frame, area, table, self.horizontal, virtual_width);
+        if !logs && outer.height > 0 && outer.width > 0 {
+            let header_bg = theme.header().bg.unwrap_or(theme.background);
+            if padding > 0 {
+                frame.buffer_mut()[(outer.x, outer.y)].set_bg(header_bg);
+            }
+            if has_scrollbar {
+                frame.buffer_mut()[(inner.right() - 1, inner.y)].set_bg(header_bg);
+            }
+        }
+        if has_scrollbar {
+            let header_rows = u16::from(!logs);
+            let bar_area = Rect::new(
+                inner.x,
+                inner.y + header_rows,
+                inner.width,
+                inner.height.saturating_sub(header_rows),
+            );
+            render_scrollbar(
+                frame,
+                bar_area,
+                self.indices.len(),
+                self.height,
+                self.offset,
+                theme,
+            );
+        }
     }
 }
 
@@ -497,7 +553,7 @@ fn table_header(source: &Source<'_>, sort: Option<(usize, bool)>, theme: Theme) 
             line
         })
     }))
-    .style(theme.title())
+    .style(theme.header())
 }
 
 fn decorated_line(
@@ -505,6 +561,8 @@ fn decorated_line(
     decoration: Option<Decoration>,
     style: Style,
     empty: Style,
+    theme: Theme,
+    selected: bool,
 ) -> Line<'static> {
     match decoration {
         Some(Decoration::Glyph(glyph)) => Line::from(vec![
@@ -516,8 +574,43 @@ fn decorated_line(
             spans.push(Span::styled(format!(" {value:>PERCENT_WIDTH$}"), style));
             Line::from(spans)
         }
+        Some(Decoration::Timeline) => {
+            let warning = if selected {
+                style
+            } else {
+                style.fg(theme.warning)
+            };
+            let subtle = if selected {
+                style
+            } else {
+                style.fg(theme.subtle)
+            };
+            timeline_line(&value, style, warning, subtle)
+        }
         None => Line::from(Span::styled(value, style)),
     }
+}
+
+fn timeline_line(value: &str, text: Style, warning: Style, subtle: Style) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut current = text;
+    for ch in value.chars() {
+        let next = match ch {
+            '⧖' | '↻' => warning,
+            '→' | '—' => subtle,
+            _ => text,
+        };
+        if !run.is_empty() && next != current {
+            spans.push(Span::styled(std::mem::take(&mut run), current));
+        }
+        current = next;
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, current));
+    }
+    Line::from(spans)
 }
 
 fn state_glyph(state: &str) -> &'static str {
@@ -535,6 +628,33 @@ fn state_glyph(state: &str) -> &'static str {
         | "BOOT_FAIL" | "BF" | "DEADLINE" | "DL" => "✗",
         "CANCELLED" | "CA" | "CANCELED" => "⊘",
         _ => " ",
+    }
+}
+
+fn node_state_glyph(state: &str) -> &'static str {
+    let base = state
+        .split(|ch: char| !ch.is_ascii_alphabetic() && ch != '_')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "IDLE" => "●",
+        "MIXED" | "MIX" => "◐",
+        "ALLOCATED" | "ALLOC" => "■",
+        "DRAINING" | "COMPLETING" | "COMP" | "PLANNED" => "◌",
+        "DOWN" | "DRAIN" | "DRAINED" | "FAIL" | "FAILING" | "NOT_RESPONDING" => "✗",
+        "RESERVED" | "MAINT" | "FUTURE" => "⊘",
+        _ => " ",
+    }
+}
+
+fn band_glyph(band: UsageBand) -> Option<&'static str> {
+    match band {
+        UsageBand::Under => Some("●"),
+        UsageBand::Over => Some("▲"),
+        UsageBand::Heavy => Some("◆"),
+        UsageBand::Unused => Some("◌"),
+        UsageBand::Unknown => None,
     }
 }
 
@@ -1082,6 +1202,99 @@ mod tests {
         let text = buffer_text(&render_table_view(&mut view, &source));
         assert!(text.contains("▰▱▱▱  25.0%"), "{text}");
         assert!(text.contains("▰▰▱▱  50.0%"), "{text}");
+    }
+
+    #[test]
+    fn pending_timeline_renders_themed_monochrome_hourglass() {
+        let today = NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let jobs = [
+            MergedJob {
+                id: "1".into(),
+                state: "RUNNING".into(),
+                submit_time: "2026-09-30T09:00:00".into(),
+                start_time: "2026-09-30T09:05:00".into(),
+                ..Default::default()
+            },
+            MergedJob {
+                id: "2".into(),
+                state: "PENDING".into(),
+                submit_time: "2026-09-30T09:10:00".into(),
+                ..Default::default()
+            },
+        ];
+        let source = Source::Jobs(&jobs);
+        let mut view = TableView::default();
+        view.rebuild(&source, today);
+        let buffer = render_table_view(&mut view, &source);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("09:10 → ⧖"), "{text}");
+        let theme = Theme::by_name("nord");
+        let (x, y) = (0..buffer.area.height)
+            .flat_map(|row| (0..buffer.area.width).map(move |col| (col, row)))
+            .find(|&(col, row)| buffer[(col, row)].symbol() == "⧖")
+            .expect("hourglass glyph");
+        assert_eq!(buffer[(x, y)].fg, theme.warning);
+        assert_eq!(buffer[(x, y)].bg, theme.stripe());
+
+        view.cursor = 1;
+        let selected = render_table_view(&mut view, &source);
+        assert_eq!(selected[(x, y)].fg, theme.selection().fg.unwrap());
+        assert_eq!(selected[(x, y)].bg, theme.selection().bg.unwrap());
+    }
+
+    #[test]
+    fn node_and_share_glyphs_tinted_headers_and_table_scrollbars_render_cleanly() {
+        let today = NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let nodes = ["IDLE", "MIXED*", "ALLOCATED", "DOWN+DRAIN"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, state)| NodeDisplay {
+                name: format!("node{index:02}"),
+                state: state.into(),
+                cpus_total: 64,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let source = Source::Nodes(&nodes);
+        let mut view = TableView {
+            filter: "◐".into(),
+            ..Default::default()
+        };
+        view.rebuild(&source, today);
+        assert!(view.indices.is_empty());
+        view.filter.clear();
+        view.rebuild(&source, today);
+        let buffer = render_table_view(&mut view, &source);
+        let text = buffer_text(&buffer);
+        for expected in ["● IDLE", "◐ MIXED*", "■ ALLOCATED"] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        view.cursor = 3;
+        let scrolled_text = buffer_text(&render_table_view(&mut view, &source));
+        assert!(
+            scrolled_text.contains("✗ DOWN+DRAIN"),
+            "missing ✗ DOWN+DRAIN: {scrolled_text}"
+        );
+        let theme = Theme::by_name("nord");
+        assert_eq!(buffer[(0, 0)].bg, theme.header().bg.unwrap());
+
+        let many: Vec<_> = (0..20)
+            .map(|i| MergedJob {
+                id: format!("{i}"),
+                state: "RUNNING".into(),
+                ..Default::default()
+            })
+            .collect();
+        let source = Source::Jobs(&many);
+        let mut view = TableView::default();
+        view.rebuild(&source, today);
+        let buffer = render_table_view(&mut view, &source);
+        let right = buffer.area.right() - 1;
+        assert_eq!(buffer[(right, 0)].bg, theme.header().bg.unwrap());
+        assert!(
+            (1..buffer.area.height).any(|y| buffer[(right, y)].symbol() == "┃"),
+            "missing table scrollbar thumb"
+        );
     }
 
     #[test]

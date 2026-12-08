@@ -37,6 +37,46 @@ use scheduler::{SECTIONS, Scheduler};
 use worker::{Work, Workers};
 
 const LOG_EXPIRY_MIN_WAIT: Duration = Duration::from_secs(60);
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(120);
+
+#[derive(Default)]
+struct LoadingAnimation {
+    frame: usize,
+    next_tick: Option<Instant>,
+}
+
+impl LoadingAnimation {
+    fn sync(&mut self, now: Instant, active: bool) -> bool {
+        if !active {
+            self.frame = 0;
+            self.next_tick = None;
+            return false;
+        }
+        match self.next_tick {
+            None => {
+                self.frame = 0;
+                self.next_tick = Some(now + ANIMATION_INTERVAL);
+                false
+            }
+            Some(deadline) if now >= deadline => {
+                let elapsed = now.saturating_duration_since(deadline);
+                let steps = (elapsed.as_millis() / ANIMATION_INTERVAL.as_millis()) as usize + 1;
+                self.frame = self.frame.wrapping_add(steps);
+                self.next_tick = Some(now + ANIMATION_INTERVAL);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.next_tick
+    }
+
+    fn frame(&self) -> usize {
+        self.frame
+    }
+}
 
 enum Event {
     Input(TerminalEvent),
@@ -247,6 +287,7 @@ struct Runtime {
     logs: LogRing,
     screen: Screen,
     releases: ReleaseChecks,
+    animation: LoadingAnimation,
     pending_legacy_cleanup: Option<PathBuf>,
     unavailable: Option<String>,
     dirty: bool,
@@ -294,6 +335,7 @@ pub fn run(
         logs,
         screen,
         releases: ReleaseChecks::new(VERSION, now),
+        animation: LoadingAnimation::default(),
         pending_legacy_cleanup: data_dir,
         unavailable: None,
         dirty: true,
@@ -330,6 +372,9 @@ impl Runtime {
                 self.dirty |= self.logs.prune(now);
             }
             self.dispatch_due(now);
+            let loading =
+                !self.suspended && self.ui.is_loading(&self.store, self.unavailable.is_some());
+            self.dirty |= self.animation.sync(now, loading);
             if self.dirty && !self.suspended {
                 self.draw()?;
             }
@@ -368,6 +413,7 @@ impl Runtime {
             self.ui.logs_visible(),
             self.logs.next_expiry(),
             self.releases.next,
+            self.animation.next_deadline(),
             now,
         )
     }
@@ -380,6 +426,7 @@ impl Runtime {
             today: chrono::Local::now().date_naive(),
             unavailable: self.unavailable.as_deref(),
             now: Instant::now(),
+            animation_frame: self.animation.frame(),
         };
         self.screen
             .terminal
@@ -686,11 +733,14 @@ impl Runtime {
         if dispatched && self.unavailable.is_some() {
             let _ = self.workers.enqueue(Work::Available);
         }
-        self.notify(if requested {
-            "Refresh requested".into()
-        } else {
-            "Refresh already in progress".into()
-        });
+        self.logs.append(
+            "INFO",
+            if requested {
+                "Refresh requested"
+            } else {
+                "Refresh already in progress"
+            },
+        );
     }
 
     fn enter_tab(&mut self) {
@@ -727,12 +777,13 @@ fn compute_next_deadline(
     logs_visible: bool,
     log_expiry: Option<Instant>,
     releases: Option<Instant>,
+    animation: Option<Instant>,
     now: Instant,
 ) -> Option<Instant> {
     let log_deadline = logs_visible
         .then(|| log_expiry.map(|expiry| expiry.max(now + LOG_EXPIRY_MIN_WAIT)))
         .flatten();
-    [scheduler, toasts, log_deadline, releases]
+    [scheduler, toasts, log_deadline, releases, animation]
         .into_iter()
         .flatten()
         .min()
@@ -913,20 +964,78 @@ mod event_tests {
         let later_expiry = Some(now + Duration::from_secs(90));
 
         assert_eq!(
-            compute_next_deadline(None, None, false, soon_expiry, None, now),
+            compute_next_deadline(None, None, false, soon_expiry, None, None, now),
             None
         );
         assert_eq!(
-            compute_next_deadline(scheduler, None, false, soon_expiry, None, now),
+            compute_next_deadline(scheduler, None, false, soon_expiry, None, None, now),
             scheduler
         );
         assert_eq!(
-            compute_next_deadline(scheduler, None, true, soon_expiry, None, now),
+            compute_next_deadline(scheduler, None, true, soon_expiry, None, None, now),
             Some(now + LOG_EXPIRY_MIN_WAIT)
         );
         assert_eq!(
-            compute_next_deadline(scheduler, None, true, later_expiry, None, now),
+            compute_next_deadline(scheduler, None, true, later_expiry, None, None, now),
             later_expiry
+        );
+    }
+
+    #[test]
+    fn loading_animation_ticks_only_while_loading_and_stops_when_idle() {
+        let start = Instant::now();
+        let mut animation = LoadingAnimation::default();
+        assert!(!animation.sync(start, false));
+        assert_eq!(animation.next_deadline(), None);
+        assert_eq!(animation.frame(), 0);
+
+        assert!(!animation.sync(start, true));
+        assert_eq!(animation.frame(), 0);
+        let first_tick = start + ANIMATION_INTERVAL;
+        assert_eq!(animation.next_deadline(), Some(first_tick));
+
+        let scheduler = Some(start + Duration::from_secs(120));
+        assert_eq!(
+            compute_next_deadline(
+                scheduler,
+                None,
+                false,
+                None,
+                None,
+                animation.next_deadline(),
+                start
+            ),
+            Some(first_tick)
+        );
+
+        assert!(!animation.sync(start + Duration::from_millis(50), true));
+        assert_eq!(animation.frame(), 0);
+
+        assert!(animation.sync(first_tick, true));
+        assert_eq!(animation.frame(), 1);
+        assert_eq!(
+            animation.next_deadline(),
+            Some(first_tick + ANIMATION_INTERVAL)
+        );
+
+        let jumped = first_tick + ANIMATION_INTERVAL * 3;
+        assert!(animation.sync(jumped, true));
+        assert_eq!(animation.frame(), 4);
+
+        assert!(!animation.sync(jumped + Duration::from_millis(10), false));
+        assert_eq!(animation.next_deadline(), None);
+        assert_eq!(animation.frame(), 0);
+        assert_eq!(
+            compute_next_deadline(
+                scheduler,
+                None,
+                false,
+                None,
+                None,
+                animation.next_deadline(),
+                jumped
+            ),
+            scheduler
         );
     }
 

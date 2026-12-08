@@ -34,6 +34,7 @@ pub(super) fn update_notice() -> Result<(), String> {
         logs: &LogRing::default(),
         today: chrono::Local::now().date_naive(),
         now,
+        animation_frame: 0,
     };
     let mut stdout = io::stdout().lock();
     let color = stdout.is_terminal();
