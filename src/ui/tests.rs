@@ -543,7 +543,7 @@ fn familiar_chrome_keeps_tab_divider_and_quit_controls_in_place() {
                     assert!(header.contains("5 Logs"));
                     assert!(footer.ends_with(" sync 0s "));
                 }
-                let theme = theme::Theme::by_name("nord");
+                let theme = theme::Theme::by_name("linear");
                 assert_eq!(buffer[(width / 2, height - 1)].bg, theme.border);
                 if width >= 72 {
                     assert!(footer.starts_with(" stoei "));
@@ -558,7 +558,7 @@ fn familiar_chrome_keeps_tab_divider_and_quit_controls_in_place() {
 #[test]
 fn release_prompt_fits_on_the_bottom_row_with_both_key_presets() {
     let store = populated_store();
-    let theme = theme::Theme::by_name("nord");
+    let theme = theme::Theme::by_name("linear");
     for (mode, quit) in [("vim", "q quit"), ("emacs", "C-q quit")] {
         let mut ui = Ui::new(Config {
             keybind_mode: mode.into(),
@@ -733,7 +733,7 @@ fn active_priority_pane_stays_visible_beside_a_wide_sidebar() {
                 "active pane missing at {width}: {header}"
             );
             let col = header.find(label).unwrap() as u16;
-            assert_eq!(buffer[(col, 2)].bg, theme::Theme::by_name("nord").accent);
+            assert_eq!(buffer[(col, 2)].bg, theme::Theme::by_name("linear").accent);
         }
     }
 }
@@ -778,7 +778,7 @@ fn settings_remain_compact_and_keep_the_focused_field_visible() {
     assert_eq!(buffer[(17, 6)].symbol(), "╭");
     assert_eq!(buffer[(82, 16)].symbol(), "╯");
     assert!(line(&buffer, 6).contains("Settings"));
-    assert!(line(&buffer, 8).contains("‹ nord ›"));
+    assert!(line(&buffer, 8).contains("‹ linear ›"));
     assert!(line(&buffer, 16).contains("Esc"));
     for (width, height) in [(55, 12), (55, 7), (100, 24)] {
         let mut ui = Ui::new(Config::default());
@@ -1444,9 +1444,9 @@ fn settings_only_apply_after_successful_persistence() {
     assert!(
         matches!(ui.handle_key(ctrl('s'), &store).first(), Some(Effect::SaveConfig(config)) if config.theme == "dracula")
     );
-    assert_eq!(ui.config().theme, "nord");
+    assert_eq!(ui.config().theme, "linear");
     ui.receive(ActionResult::ConfigSaved(Err("read-only directory".into())));
-    assert_eq!(ui.config().theme, "nord");
+    assert_eq!(ui.config().theme, "linear");
     assert!(
         matches!(ui.modals.last(), Some(Modal::Settings(view)) if !view.saving && view.error.is_some())
     );

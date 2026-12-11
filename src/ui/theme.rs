@@ -68,6 +68,10 @@ impl Theme {
                 0xa78bfa, 0x6ee7a7, 0xeaeaea, 0x9b9b9b, 0x3a3a3a, 0xff5c72, 0xa3be8c, 0xebcb8b,
                 0x202020,
             ],
+            "linear" => [
+                0x5e6ad2, 0x8b93e6, 0xf7f8f8, 0x8a8f98, 0x23252a, 0xeb5757, 0x4cb782, 0xf2994a,
+                0x0f1011,
+            ],
             _ => [
                 0x88c0d0, 0x88c0d0, 0xe5e9f0, 0xd8dee9, 0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b,
                 0x2e3440,
@@ -182,7 +186,7 @@ mod tests {
             .iter()
             .map(|name| Theme::by_name(name))
             .collect();
-        assert_eq!(palettes.len(), 14);
+        assert_eq!(palettes.len(), 15);
         assert!(
             palettes
                 .iter()

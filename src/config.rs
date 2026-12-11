@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub const THEMES: [&str; 14] = [
+pub const THEMES: [&str; 15] = [
     "oc-1",
     "tokyonight",
     "dracula",
@@ -19,6 +19,7 @@ pub const THEMES: [&str; 14] = [
     "vesper",
     "gruvbox",
     "charm",
+    "linear",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -33,7 +34,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: "nord".into(),
+            theme: "linear".into(),
             refresh_interval: 120.0,
             job_history_days: 7,
             log_viewer_lines: 10_000,
